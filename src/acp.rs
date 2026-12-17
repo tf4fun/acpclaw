@@ -1,8 +1,15 @@
+//! Resident ACP workers: one supervised stdio child per configured agent,
+//! kept alive across chats and restarted with backoff after a crash.
+
+mod transport;
+mod worker;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::{BoxFuture, schema::v1::SessionId};
-use anyhow::{Result, bail};
+use agent_client_protocol::BoxFuture;
+use agent_client_protocol::schema::v1::SessionId;
+use anyhow::Result;
 
 use crate::config::AgentConfig;
 use crate::state::StateStore;
@@ -44,9 +51,11 @@ pub trait WorkerPool: Send + Sync {
     fn shutdown(&self) -> BoxFuture<'_, Result<()>>;
 }
 
+/// Start one resident supervisor per agent. Children are spawned
+/// immediately, before any message arrives.
 pub async fn start(
-    _agents: &[AgentConfig],
-    _state: Arc<dyn StateStore>,
+    agents: &[AgentConfig],
+    state: Arc<dyn StateStore>,
 ) -> Result<Arc<dyn WorkerPool>> {
-    bail!("resident workers are pending M2")
+    worker::start_pool(agents, state).await
 }

@@ -13,6 +13,7 @@ dependencies = [
  "clap",
  "futures",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
