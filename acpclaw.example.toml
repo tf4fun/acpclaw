@@ -1,0 +1,28 @@
+log_level = "info"
+state_dir = "~/.local/state/acpclaw"
+default_agent = "personal"
+
+[[agents]]
+name = "personal"
+home_dir = "~/agents/personal"
+command = ["opencode", "acp"]
+permission_mode = "auto_approve" # or "deny_all"
+# model = "provider/model"
+# env = { EXAMPLE = "value" }
+routes = [{ channel = "qqbot", chat_id = "group-openid" }]
+
+[channels.weixin]
+enabled = false
+base_url = "https://ilinkai.weixin.qq.com"
+default_agent = "personal"
+allow_from = ["peer@im.wechat"]
+# Omit these to use credentials saved by weixin-login.
+# token_env = "WEIXIN_TOKEN"
+# account_id = "bot-id"
+
+[channels.qqbot]
+enabled = false
+app_id_env = "QQ_APP_ID"
+client_secret_env = "QQ_CLIENT_SECRET"
+default_agent = "personal"
+allow_from = ["user-openid", "member-openid"]

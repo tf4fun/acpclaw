@@ -1,0 +1,57 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelKind {
+    Weixin,
+    Qqbot,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatType {
+    Dm,
+    Group,
+}
+
+/// A group shares one conversation across senders.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct ChatKey {
+    pub channel: ChannelKind,
+    pub chat_type: ChatType,
+    pub chat_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct TurnKey {
+    pub agent: String,
+    pub chat: ChatKey,
+}
+
+#[derive(Clone)]
+pub enum ReplyContext {
+    Weixin { context_token: Option<String> },
+    Qqbot { msg_id: String, msg_seq: u32 },
+}
+
+pub struct InboundMessage {
+    pub chat: ChatKey,
+    pub peer_id: String,
+    pub msg_id: String,
+    pub text: String,
+    pub reply_context: Option<ReplyContext>,
+}
+
+/// One chunk, already sequenced by the router.
+pub struct OutboundMessage {
+    pub chat: ChatKey,
+    pub text: String,
+    pub reply_context: ReplyContext,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlashCommand {
+    New,
+    Stop,
+    Status,
+}
