@@ -28,12 +28,26 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
     match cli.command {
-        Command::Check => config.validate(),
+        Command::Check => {
+            config.validate()?;
+            println!("configuration OK ({} agent(s))", config.agents.len());
+            Ok(())
+        }
         Command::Run => {
             config.validate()?;
+            if !config.channels.weixin.enabled && !config.channels.qqbot.enabled {
+                bail!(
+                    "at least one channel must be enabled to run (channels.weixin.enabled or channels.qqbot.enabled)"
+                );
+            }
             bail!("daemon wiring is pending M3")
         }
         Command::WeixinLogin => {
+            // Login bootstrap is deliberately independent of agent and
+            // other-channel validation: it needs only a valid Weixin base
+            // URL and a writable state directory, and it works while the
+            // Weixin channel is still disabled.
+            config.channels.weixin.validate_base_url()?;
             let store = state::open(&config.state_dir).await?;
             weixin::login(&config.channels.weixin, store).await
         }

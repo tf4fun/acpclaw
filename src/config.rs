@@ -1,9 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::state::WeixinCredentials;
 use crate::types::ChannelKind;
 
 #[derive(Deserialize)]
@@ -29,14 +33,530 @@ fn default_state_dir() -> PathBuf {
 
 impl Config {
     /// Parse and resolve paths relative to the configuration file.
-    pub fn load(_path: &Path) -> Result<Self> {
-        bail!("configuration loading is pending M1")
+    ///
+    /// `~/` in `state_dir` and in each agent `home_dir` is expanded, relative
+    /// paths are resolved against the directory containing the configuration
+    /// file, and existing paths are canonicalized. Loading only parses the
+    /// file: existence of workspaces and executables, routing references and
+    /// credentials are checked by [`Config::validate`]. This separation lets
+    /// `weixin-login` bootstrap credentials before any agent is valid.
+    pub fn load(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file `{}`", path.display()))?;
+        let mut config: Config = toml::from_str(&content)
+            .with_context(|| format!("failed to parse config file `{}`", path.display()))?;
+        config.state_dir = resolve_config_path(path, &config.state_dir)?;
+        for agent in &mut config.agents {
+            agent.home_dir = resolve_config_path(path, &agent.home_dir)?;
+        }
+        Ok(config)
     }
 
     /// Check agent paths, executable lookup, routes and channel settings.
+    ///
+    /// Errors are field-specific (for example `agents[0].command` or
+    /// `channels.qqbot.client_secret_env`) and never contain secret values.
+    /// Secrets from the environment are only resolved for enabled channels.
+    /// For an enabled Weixin channel without an explicit token, the saved
+    /// login under `state_dir` is consulted read-only: `check` never writes
+    /// state.
     pub fn validate(&self) -> Result<()> {
-        bail!("configuration validation is pending M1")
+        let level = self.log_level.trim().to_ascii_lowercase();
+        if !matches!(
+            level.as_str(),
+            "error" | "warn" | "info" | "debug" | "trace" | "off"
+        ) {
+            bail!(
+                "log_level: invalid level `{}` (expected error, warn, info, debug, trace or off)",
+                self.log_level
+            );
+        }
+        if self.state_dir.as_os_str().is_empty() {
+            bail!("state_dir: must not be empty");
+        }
+        if self.agents.is_empty() {
+            bail!("agents: at least one [[agents]] entry is required");
+        }
+
+        let mut names: HashSet<String> = HashSet::new();
+        let mut canonical_homes: HashMap<PathBuf, String> = HashMap::new();
+        // (channel, "chat_id" | "peer_id", selector value)
+        let mut route_selectors: HashSet<(ChannelKind, &'static str, String)> = HashSet::new();
+
+        for (index, agent) in self.agents.iter().enumerate() {
+            if agent.name.trim().is_empty() {
+                bail!("agents[{index}].name: must not be blank");
+            }
+            if !names.insert(agent.name.clone()) {
+                bail!(
+                    "agents[{index}].name: duplicate agent name `{}`",
+                    agent.name
+                );
+            }
+
+            let metadata = fs::metadata(&agent.home_dir).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    anyhow::anyhow!(
+                        "agents[{index}].home_dir: directory does not exist: `{}`",
+                        agent.home_dir.display()
+                    )
+                } else {
+                    anyhow::anyhow!(
+                        "agents[{index}].home_dir: cannot access `{}`: {e}",
+                        agent.home_dir.display()
+                    )
+                }
+            })?;
+            if !metadata.is_dir() {
+                bail!(
+                    "agents[{index}].home_dir: not a directory: `{}`",
+                    agent.home_dir.display()
+                );
+            }
+            let canonical_home = fs::canonicalize(&agent.home_dir).with_context(|| {
+                format!(
+                    "agents[{index}].home_dir: cannot canonicalize `{}`",
+                    agent.home_dir.display()
+                )
+            })?;
+            if let Some(previous) =
+                canonical_homes.insert(canonical_home.clone(), agent.name.clone())
+            {
+                bail!(
+                    "agents[{index}].home_dir: workspace `{}` is also used by agent `{previous}`; agent home_dir values must be distinct",
+                    agent.home_dir.display()
+                );
+            }
+
+            if agent.command.is_empty() {
+                bail!("agents[{index}].command: must contain at least the executable");
+            }
+            if agent.command[0].trim().is_empty() {
+                bail!("agents[{index}].command: executable must not be blank");
+            }
+            if agent.command.iter().any(|arg| arg.contains('\0')) {
+                bail!("agents[{index}].command: arguments must not contain NUL bytes");
+            }
+            for (key, value) in &agent.env {
+                if key.trim().is_empty() || key.contains('=') || key.contains('\0') {
+                    bail!("agents[{index}].env: invalid variable name `{key}`");
+                }
+                if value.contains('\0') {
+                    bail!("agents[{index}].env.{key}: value must not contain NUL bytes");
+                }
+            }
+            if let Some(model) = &agent.model {
+                if model.trim().is_empty() {
+                    bail!("agents[{index}].model: must not be blank");
+                }
+            }
+
+            for (route_index, route) in agent.routes.iter().enumerate() {
+                let field = format!("agents[{index}].routes[{route_index}]");
+                let (selector_kind, selector) = match (&route.chat_id, &route.peer_id) {
+                    (Some(_), Some(_)) => {
+                        bail!("{field}: exactly one of chat_id or peer_id must be set, not both")
+                    }
+                    (None, None) => {
+                        bail!("{field}: exactly one of chat_id or peer_id must be set")
+                    }
+                    (Some(value), None) => ("chat_id", value),
+                    (None, Some(value)) => ("peer_id", value),
+                };
+                if selector.trim().is_empty() {
+                    bail!("{field}.{selector_kind}: must not be blank");
+                }
+                let key = (route.channel, selector_kind, selector.clone());
+                if !route_selectors.insert(key) {
+                    bail!(
+                        "{field}: ambiguous route for channel `{}` {selector_kind} `{selector}`; another agent already claims this selector",
+                        channel_name(route.channel)
+                    );
+                }
+            }
+
+            validate_executable(agent, index, &canonical_home)?;
+        }
+
+        check_agent_ref(self.default_agent.as_deref(), "default_agent", &names)?;
+
+        // --- Weixin channel -------------------------------------------------
+        let weixin = &self.channels.weixin;
+        weixin.validate_base_url()?;
+        validate_secret_pair(
+            &weixin.token,
+            &weixin.token_env,
+            "channels.weixin.token",
+            "channels.weixin.token_env",
+        )?;
+        if let Some(account_id) = &weixin.account_id {
+            if account_id.trim().is_empty() {
+                bail!("channels.weixin.account_id: must not be blank");
+            }
+        }
+        check_allow_from(weixin.allow_from.as_ref(), "channels.weixin.allow_from")?;
+        check_agent_ref(
+            weixin.default_agent.as_deref(),
+            "channels.weixin.default_agent",
+            &names,
+        )?;
+        if weixin.enabled {
+            let token = weixin.resolved_token()?;
+            if token.is_none() {
+                validate_saved_weixin_credentials(self, weixin.account_id.as_deref())?;
+            }
+        }
+
+        // --- QQBot channel --------------------------------------------------
+        let qqbot = &self.channels.qqbot;
+        validate_secret_pair(
+            &qqbot.app_id,
+            &qqbot.app_id_env,
+            "channels.qqbot.app_id",
+            "channels.qqbot.app_id_env",
+        )?;
+        validate_secret_pair(
+            &qqbot.client_secret,
+            &qqbot.client_secret_env,
+            "channels.qqbot.client_secret",
+            "channels.qqbot.client_secret_env",
+        )?;
+        check_allow_from(qqbot.allow_from.as_ref(), "channels.qqbot.allow_from")?;
+        check_agent_ref(
+            qqbot.default_agent.as_deref(),
+            "channels.qqbot.default_agent",
+            &names,
+        )?;
+        if qqbot.enabled {
+            if qqbot.resolved_app_id()?.is_none() {
+                bail!(
+                    "channels.qqbot.app_id: required when the qqbot channel is enabled (set app_id or app_id_env)"
+                );
+            }
+            if qqbot.resolved_client_secret()?.is_none() {
+                bail!(
+                    "channels.qqbot.client_secret: required when the qqbot channel is enabled (set client_secret or client_secret_env)"
+                );
+            }
+        }
+
+        Ok(())
     }
+}
+
+fn channel_name(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Weixin => "weixin",
+        ChannelKind::Qqbot => "qqbot",
+    }
+}
+
+fn check_agent_ref(value: Option<&str>, field: &str, names: &HashSet<String>) -> Result<()> {
+    if let Some(name) = value {
+        if name.trim().is_empty() {
+            bail!("{field}: must not be blank");
+        }
+        if !names.contains(name) {
+            bail!("{field}: unknown agent `{name}`");
+        }
+    }
+    Ok(())
+}
+
+fn check_allow_from(allow_from: Option<&Vec<String>>, field: &str) -> Result<()> {
+    if let Some(entries) = allow_from {
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.trim().is_empty() {
+                bail!("{field}[{index}]: peer id must not be blank");
+            }
+        }
+        // An empty list is meaningful: it denies every peer.
+    }
+    Ok(())
+}
+
+/// Validate a literal/environment secret pair shape without resolving it.
+fn validate_secret_pair(
+    literal: &Option<String>,
+    env_name: &Option<String>,
+    literal_field: &str,
+    env_field: &str,
+) -> Result<()> {
+    match (literal, env_name) {
+        (Some(_), Some(_)) => {
+            bail!("{literal_field} and {env_field}: mutually exclusive; set only one of them")
+        }
+        (Some(value), None) => {
+            if value.trim().is_empty() {
+                bail!("{literal_field}: must not be blank");
+            }
+        }
+        (None, Some(name)) => {
+            if name.trim().is_empty() {
+                bail!("{env_field}: environment variable name must not be blank");
+            }
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+/// Resolve a literal/environment secret pair.
+///
+/// The environment is only consulted when an env var name is configured.
+/// Errors name the field and the environment variable, never any value.
+fn resolve_secret(
+    literal: &Option<String>,
+    env_name: &Option<String>,
+    literal_field: &str,
+    env_field: &str,
+) -> Result<Option<String>> {
+    validate_secret_pair(literal, env_name, literal_field, env_field)?;
+    match (literal, env_name) {
+        (Some(value), None) => Ok(Some(value.clone())),
+        (None, Some(name)) => match env::var(name) {
+            Ok(value) => {
+                if value.is_empty() {
+                    bail!("{env_field}: environment variable `{name}` is empty");
+                }
+                Ok(Some(value))
+            }
+            Err(env::VarError::NotPresent) => {
+                bail!("{env_field}: environment variable `{name}` is not set")
+            }
+            Err(env::VarError::NotUnicode(_)) => {
+                bail!("{env_field}: environment variable `{name}` is not valid Unicode")
+            }
+        },
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => unreachable!("rejected by validate_secret_pair"),
+    }
+}
+
+fn validate_http_url(value: &str, field: &str) -> Result<()> {
+    let url = reqwest::Url::parse(value)
+        .map_err(|e| anyhow::anyhow!("{field}: invalid URL `{value}`: {e}"))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        bail!("{field}: URL scheme must be http or https, got `{value}`");
+    }
+    match url.host_str() {
+        Some(host) if !host.is_empty() => Ok(()),
+        _ => bail!("{field}: URL must contain a host, got `{value}`"),
+    }
+}
+
+/// When an enabled Weixin channel has no explicit token, `check` requires a
+/// usable saved login. This only reads state; it never writes it.
+fn validate_saved_weixin_credentials(
+    config: &Config,
+    account_selector: Option<&str>,
+) -> Result<()> {
+    let path = expand_tilde(&config.state_dir)?.join("weixin-credentials.json");
+    let content = fs::read_to_string(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "channels.weixin.token: no token or token_env configured and no saved credentials found at `{}` (run `acpclaw weixin-login` or set a token)",
+                path.display()
+            )
+        } else {
+            anyhow::anyhow!(
+                "channels.weixin.token: cannot read saved credentials at `{}`: {e}",
+                path.display()
+            )
+        }
+    })?;
+    let saved: WeixinCredentials = serde_json::from_str(&content).map_err(|e| {
+        anyhow::anyhow!(
+            "channels.weixin: saved credentials at `{}` are malformed: {e}",
+            path.display()
+        )
+    })?;
+    if saved.bot_token.trim().is_empty() || saved.account_id.trim().is_empty() {
+        bail!(
+            "channels.weixin: saved credentials at `{}` are incomplete",
+            path.display()
+        );
+    }
+    if let Some(selector) = account_selector {
+        if selector != saved.account_id {
+            bail!(
+                "channels.weixin.account_id: selector does not match the saved credentials account"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_executable(agent: &AgentConfig, index: usize, canonical_home: &Path) -> Result<()> {
+    let field = format!("agents[{index}].command");
+    let program = &agent.command[0];
+    if program.contains('/') {
+        let program_path = Path::new(program);
+        let candidate = if program_path.is_absolute() {
+            program_path.to_path_buf()
+        } else {
+            canonical_home.join(program_path)
+        };
+        check_executable_file(&candidate, &field, program)?;
+        return Ok(());
+    }
+
+    // Bare program name: search the effective PATH (the agent's own `env`
+    // overrides win over the daemon environment). Relative PATH entries are
+    // resolved against the child's working directory, as the OS would.
+    let path_var: OsString = match agent.env.get("PATH") {
+        Some(value) => OsString::from(value),
+        None => env::var_os("PATH").ok_or_else(|| {
+            anyhow::anyhow!(
+                "{field}: cannot look up executable `{program}` for agent `{}` because PATH is not set",
+                agent.name
+            )
+        })?,
+    };
+    if path_var.is_empty() {
+        // An empty PATH element denotes the current directory (home_dir).
+        if is_executable_file(&canonical_home.join(program)) {
+            return Ok(());
+        }
+        bail!(
+            "{field}: executable `{program}` not found in the effective PATH for agent `{}`",
+            agent.name
+        );
+    }
+    for dir in env::split_paths(&path_var) {
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            canonical_home.join(dir)
+        };
+        if is_executable_file(&dir.join(program)) {
+            return Ok(());
+        }
+    }
+    bail!(
+        "{field}: executable `{program}` not found in the effective PATH for agent `{}`",
+        agent.name
+    )
+}
+
+fn check_executable_file(path: &Path, field: &str, program: &str) -> Result<()> {
+    let metadata = fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "{field}: executable `{program}` not found at `{}`",
+                path.display()
+            )
+        } else {
+            anyhow::anyhow!(
+                "{field}: cannot access executable `{program}` at `{}`: {e}",
+                path.display()
+            )
+        }
+    })?;
+    if !metadata.is_file() {
+        bail!(
+            "{field}: executable `{program}` at `{}` is not a regular file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            bail!(
+                "{field}: executable `{program}` at `{}` is not executable",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return metadata.permissions().mode() & 0o111 != 0;
+    }
+    #[allow(unreachable_code)]
+    true
+}
+
+fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = env::var_os("HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(home) = env::var_os("USERPROFILE") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home));
+        }
+    }
+    None
+}
+
+fn expand_tilde(path: &Path) -> Result<PathBuf> {
+    expand_tilde_with(path, home_dir().as_deref())
+}
+
+fn expand_tilde_with(path: &Path, home: Option<&Path>) -> Result<PathBuf> {
+    let Some(text) = path.to_str() else {
+        return Ok(path.to_path_buf());
+    };
+    let rest = if text == "~" {
+        Some("")
+    } else {
+        text.strip_prefix("~/")
+    };
+    match rest {
+        None => Ok(path.to_path_buf()),
+        Some(rest) => match home {
+            Some(home) => Ok(if rest.is_empty() {
+                home.to_path_buf()
+            } else {
+                home.join(rest)
+            }),
+            None => {
+                bail!(
+                    "cannot expand `~` in path `{}`: HOME is not set",
+                    path.display()
+                )
+            }
+        },
+    }
+}
+
+fn config_base_dir(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        match path.parent() {
+            Some(parent) => Ok(parent.to_path_buf()),
+            None => Ok(PathBuf::from("/")),
+        }
+    } else {
+        let cwd = env::current_dir().context("cannot determine the current directory")?;
+        match cwd.join(path).parent() {
+            Some(parent) => Ok(parent.to_path_buf()),
+            None => Ok(cwd),
+        }
+    }
+}
+
+fn resolve_config_path(config_path: &Path, raw: &Path) -> Result<PathBuf> {
+    let expanded = expand_tilde(raw)?;
+    let resolved = if expanded.is_absolute() {
+        expanded
+    } else {
+        config_base_dir(config_path)?.join(expanded)
+    };
+    Ok(fs::canonicalize(&resolved).unwrap_or(resolved))
 }
 
 #[derive(Clone, Deserialize)]
@@ -54,7 +574,7 @@ pub struct AgentConfig {
     pub routes: Vec<Route>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     #[default]
@@ -103,6 +623,27 @@ impl Default for WeixinConfig {
     }
 }
 
+impl WeixinConfig {
+    /// Validate only the base URL. This is all `weixin-login` needs besides
+    /// a writable state directory, so login can bootstrap a disabled
+    /// channel without valid agents or other credentials.
+    pub fn validate_base_url(&self) -> Result<()> {
+        validate_http_url(&self.base_url, "channels.weixin.base_url")
+    }
+
+    /// Resolve the configured token (literal or via `token_env`), if any.
+    /// Returns `None` when neither is configured, meaning the saved login
+    /// should be used. Shared with the M3 channel implementation.
+    pub fn resolved_token(&self) -> Result<Option<String>> {
+        resolve_secret(
+            &self.token,
+            &self.token_env,
+            "channels.weixin.token",
+            "channels.weixin.token_env",
+        )
+    }
+}
+
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QqbotConfig {
@@ -113,4 +654,615 @@ pub struct QqbotConfig {
     pub client_secret_env: Option<String>,
     pub allow_from: Option<Vec<String>>,
     pub default_agent: Option<String>,
+}
+
+impl QqbotConfig {
+    /// Resolve the configured app id (literal or via `app_id_env`), if any.
+    /// Shared with the M3 channel implementation.
+    pub fn resolved_app_id(&self) -> Result<Option<String>> {
+        resolve_secret(
+            &self.app_id,
+            &self.app_id_env,
+            "channels.qqbot.app_id",
+            "channels.qqbot.app_id_env",
+        )
+    }
+
+    /// Resolve the configured client secret (literal or via
+    /// `client_secret_env`), if any. Shared with the M3 channel
+    /// implementation.
+    pub fn resolved_client_secret(&self) -> Result<Option<String>> {
+        resolve_secret(
+            &self.client_secret,
+            &self.client_secret_env,
+            "channels.qqbot.client_secret",
+            "channels.qqbot.client_secret_env",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn set_env(name: &str, value: Option<&str>) {
+        // SAFETY: tests that mutate the environment hold ENV_LOCK, and the
+        // variable names used here are unique to these tests.
+        unsafe {
+            match value {
+                Some(value) => env::set_var(name, value),
+                None => env::remove_var(name),
+            }
+        }
+    }
+
+    fn write_executable(path: &Path, executable: bool) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    /// A Config that passes validation, rooted in `dir`.
+    fn valid_config(dir: &Path) -> Config {
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let bin = dir.join("bin");
+        let executable = bin.join("agent-bin");
+        write_executable(&executable, true);
+        Config {
+            log_level: "info".into(),
+            state_dir: dir.join("state"),
+            default_agent: Some("personal".into()),
+            agents: vec![AgentConfig {
+                name: "personal".into(),
+                home_dir: home,
+                command: vec![executable.to_string_lossy().into_owned()],
+                env: BTreeMap::new(),
+                model: None,
+                permission_mode: PermissionMode::AutoApprove,
+                routes: Vec::new(),
+            }],
+            channels: Channels::default(),
+        }
+    }
+
+    fn write_saved_credentials(config: &Config, account_id: &str) {
+        fs::create_dir_all(&config.state_dir).unwrap();
+        let body = format!(
+            "{{\"bot_token\":\"saved-token\",\"account_id\":\"{account_id}\",\"ilink_user_id\":\"user-1\",\"base_url\":null}}"
+        );
+        fs::write(config.state_dir.join("weixin-credentials.json"), body).unwrap();
+    }
+
+    fn write_config(dir: &Path, body: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("acpclaw.toml");
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn example_file_parses_with_defaults() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("acpclaw.example.toml");
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.log_level, "info");
+        assert_eq!(config.default_agent.as_deref(), Some("personal"));
+        assert_eq!(config.agents.len(), 1);
+        let agent = &config.agents[0];
+        assert_eq!(agent.name, "personal");
+        assert_eq!(agent.command, vec!["opencode".to_string(), "acp".into()]);
+        assert_eq!(agent.permission_mode, PermissionMode::AutoApprove);
+        assert_eq!(agent.routes.len(), 1);
+        assert_eq!(agent.routes[0].channel, ChannelKind::Qqbot);
+        assert_eq!(agent.routes[0].chat_id.as_deref(), Some("group-openid"));
+        assert!(!config.channels.weixin.enabled);
+        assert_eq!(
+            config.channels.weixin.base_url,
+            "https://ilinkai.weixin.qq.com"
+        );
+        assert_eq!(
+            config
+                .channels
+                .weixin
+                .allow_from
+                .as_ref()
+                .map(|entries| entries.join(",")),
+            Some("peer@im.wechat".to_string())
+        );
+        assert!(!config.channels.qqbot.enabled);
+        assert_eq!(
+            config.channels.qqbot.app_id_env.as_deref(),
+            Some("QQ_APP_ID")
+        );
+    }
+
+    #[test]
+    fn load_applies_omitted_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("home")).unwrap();
+        let body = format!("[[agents]]\nname = \"a\"\nhome_dir = \"home\"\ncommand = [\"true\"]\n");
+        let path = write_config(dir.path(), &body);
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.log_level, "info");
+        // Default state dir is expanded from `~/`.
+        assert!(config.state_dir.is_absolute(), "{:?}", config.state_dir);
+        assert!(config.state_dir.ends_with(".local/state/acpclaw"));
+        assert_eq!(
+            config.agents[0].permission_mode,
+            PermissionMode::AutoApprove
+        );
+        assert!(config.agents[0].env.is_empty());
+        assert!(config.agents[0].routes.is_empty());
+        assert!(!config.channels.weixin.enabled);
+        assert!(!config.channels.qqbot.enabled);
+        assert_eq!(
+            config.channels.weixin.base_url,
+            "https://ilinkai.weixin.qq.com"
+        );
+    }
+
+    #[test]
+    fn load_resolves_relative_paths_against_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(sub.join("home")).unwrap();
+        fs::create_dir_all(sub.join("state")).unwrap();
+        let body = "state_dir = \"state\"\n[[agents]]\nname = \"a\"\nhome_dir = \"home\"\ncommand = [\"true\"]\n";
+        let path = write_config(&sub, body);
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.state_dir,
+            fs::canonicalize(sub.join("state")).unwrap()
+        );
+        assert_eq!(
+            config.agents[0].home_dir,
+            fs::canonicalize(sub.join("home")).unwrap()
+        );
+    }
+
+    #[test]
+    fn expand_tilde_uses_supplied_home() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            expand_tilde_with(Path::new("~"), Some(home)).unwrap(),
+            PathBuf::from("/home/tester")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("~/agents/a"), Some(home)).unwrap(),
+            PathBuf::from("/home/tester/agents/a")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("/abs/path"), Some(home)).unwrap(),
+            PathBuf::from("/abs/path")
+        );
+        assert!(expand_tilde_with(Path::new("~"), None).is_err());
+    }
+
+    #[test]
+    fn load_rejects_unknown_fields_and_bad_permission_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "bogus = 1\nagents = []\n");
+        let err = Config::load(&path).err().expect("unknown field must fail");
+        assert!(format!("{err:#}").contains("bogus"), "{err:#}");
+
+        let body = "[[agents]]\nname=\"a\"\nhome_dir=\".\"\ncommand=[\"true\"]\npermission_mode=\"yolo\"\n";
+        let path = write_config(dir.path(), body);
+        let err = Config::load(&path)
+            .err()
+            .expect("bad permission mode must fail");
+        assert!(format!("{err:#}").contains("permission_mode"), "{err:#}");
+    }
+
+    #[test]
+    fn load_missing_file_is_an_error() {
+        let err = Config::load(Path::new("definitely/missing/acpclaw.toml"))
+            .err()
+            .expect("missing file must fail");
+        assert!(format!("{err:#}").contains("failed to read"), "{err:#}");
+    }
+
+    #[test]
+    fn valid_config_passes_and_disabled_channels_skip_secret_resolution() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = valid_config(dir.path());
+        // Disabled QQ channel references env vars that are not set: `check`
+        // must not resolve them (the example config relies on this).
+        set_env("ACPCAW_TEST_MISSING_APP", None);
+        set_env("ACPCAW_TEST_MISSING_SECRET", None);
+        config.channels.qqbot.app_id_env = Some("ACPCAW_TEST_MISSING_APP".into());
+        config.channels.qqbot.client_secret_env = Some("ACPCAW_TEST_MISSING_SECRET".into());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_bad_log_level_empty_agents_and_unknown_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = valid_config(dir.path());
+        config.log_level = "bogus".into();
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("log_level"), "{err:#}");
+
+        config.log_level = "INFO".into();
+        config.validate().unwrap();
+
+        let mut config = valid_config(dir.path());
+        config.agents.clear();
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("agents"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.default_agent = Some("ghost".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("default_agent"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.channels.weixin.default_agent = Some("ghost".into());
+        let err = config.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("channels.weixin.default_agent"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_names_and_homes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = valid_config(dir.path());
+        let mut second = config.agents[0].clone();
+        second.name = "personal".into();
+        config.agents.push(second);
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("name"), "{err:#}");
+
+        // Distinct directory for the second agent, but a symlink back to the
+        // first workspace must still be rejected via canonicalization.
+        let mut config = valid_config(dir.path());
+        let second_home = dir.path().join("home2");
+        fs::create_dir_all(&second_home).unwrap();
+        let mut second = config.agents[0].clone();
+        second.name = "other".into();
+        second.home_dir = second_home.clone();
+        config.agents.push(second.clone());
+        config.validate().unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("home-link");
+            let first_home = config.agents[0].home_dir.clone();
+            std::os::unix::fs::symlink(&first_home, &link).unwrap();
+            config.agents[1].home_dir = link;
+            let err = config.validate().unwrap_err();
+            assert!(format!("{err:#}").contains("home_dir"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_missing_and_file_home_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = valid_config(dir.path());
+        config.agents[0].home_dir = dir.path().join("does-not-exist");
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("home_dir"), "{err:#}");
+
+        let file = dir.path().join("afile");
+        fs::write(&file, "x").unwrap();
+        config.agents[0].home_dir = file;
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("not a directory"), "{err:#}");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_argv_and_missing_or_nonexecutable_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut config = valid_config(dir.path());
+        config.agents[0].command = Vec::new();
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("command"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.agents[0].command = vec!["  ".into()];
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("command"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.agents[0].command = vec![dir.path().join("missing-bin").display().to_string()];
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("command"), "{err:#}");
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+
+        #[cfg(unix)]
+        {
+            let mut config = valid_config(dir.path());
+            let plain = dir.path().join("plain-bin");
+            write_executable(&plain, false);
+            config.agents[0].command = vec![plain.display().to_string()];
+            let err = config.validate().unwrap_err();
+            assert!(format!("{err:#}").contains("not executable"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn executable_lookup_uses_child_cwd_and_effective_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = valid_config(dir.path());
+        let home = config.agents[0].home_dir.clone();
+
+        // Relative executable is resolved against home_dir.
+        write_executable(&home.join("local-agent"), true);
+        config.agents[0].command = vec!["./local-agent".into()];
+        config.validate().unwrap();
+
+        // Bare name found via the agent's own PATH override.
+        let bin = dir.path().join("pathbin");
+        write_executable(&bin.join("path-agent"), true);
+        config.agents[0].command = vec!["path-agent".into()];
+        config.agents[0]
+            .env
+            .insert("PATH".into(), bin.display().to_string());
+        config.validate().unwrap();
+
+        // A relative PATH entry is resolved against home_dir.
+        write_executable(&home.join("relbin").join("rel-agent"), true);
+        config.agents[0].command = vec!["rel-agent".into()];
+        config.agents[0].env.insert("PATH".into(), "relbin".into());
+        config.validate().unwrap();
+
+        // The same name is not found when the effective PATH lacks it, even
+        // though it exists under home_dir.
+        let empty = dir.path().join("emptybin");
+        fs::create_dir_all(&empty).unwrap();
+        config.agents[0]
+            .env
+            .insert("PATH".into(), empty.display().to_string());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("command"), "{err:#}");
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+    }
+
+    #[test]
+    fn validate_rejects_bad_routes_and_ambiguous_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = |chat: Option<&str>, peer: Option<&str>| Route {
+            channel: ChannelKind::Qqbot,
+            chat_id: chat.map(str::to_string),
+            peer_id: peer.map(str::to_string),
+        };
+
+        let mut config = valid_config(dir.path());
+        config.agents[0].routes = vec![route(Some("c"), Some("p"))];
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("routes[0]"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.agents[0].routes = vec![route(None, None)];
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("routes[0]"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.agents[0].routes = vec![route(Some("  "), None)];
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("chat_id"), "{err:#}");
+
+        // Duplicate chat selector claimed by two agents is ambiguous.
+        let mut config = valid_config(dir.path());
+        let second_home = dir.path().join("home2");
+        fs::create_dir_all(&second_home).unwrap();
+        let mut second = config.agents[0].clone();
+        second.name = "other".into();
+        second.home_dir = second_home;
+        config.agents[0].routes = vec![route(Some("group-1"), None)];
+        second.routes = vec![route(Some("group-1"), None)];
+        config.agents.push(second);
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("ambiguous"), "{err:#}");
+
+        // The same value used once as chat_id and once as peer_id is not
+        // ambiguous: chat matching takes precedence.
+        config.agents[1].routes = vec![route(None, Some("group-1"))];
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_bad_env_model_and_allow_from() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut config = valid_config(dir.path());
+        config.agents[0].env.insert("BAD=NAME".into(), "x".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("env"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.agents[0].model = Some(" ".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("model"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.channels.qqbot.allow_from = Some(vec!["ok".into(), " ".into()]);
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("allow_from"), "{err:#}");
+
+        // Empty allowlist is valid and means "deny everyone".
+        let mut config = valid_config(dir.path());
+        config.channels.qqbot.allow_from = Some(Vec::new());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_invalid_weixin_base_url_even_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad in [
+            "not-a-url",
+            "ftp://example.com",
+            "https://",
+            "https://ho st/x",
+        ] {
+            let mut config = valid_config(dir.path());
+            config.channels.weixin.base_url = bad.into();
+            let err = config.validate().unwrap_err();
+            assert!(format!("{err:#}").contains("base_url"), "{bad}: {err:#}");
+        }
+        let mut config = valid_config(dir.path());
+        config.channels.weixin.base_url = "http://127.0.0.1:8911/base".into();
+        config.validate().unwrap();
+        // Login bootstrap validates only the URL, independent of agents.
+        config.agents.clear();
+        config.channels.weixin.validate_base_url().unwrap();
+        config.channels.weixin.base_url = "nope".into();
+        let err = config.channels.weixin.validate_base_url().unwrap_err();
+        assert!(format!("{err:#}").contains("base_url"), "{err:#}");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_secret_pairs_even_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut config = valid_config(dir.path());
+        config.channels.weixin.token = Some("t".into());
+        config.channels.weixin.token_env = Some("SOME_ENV".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("token"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.channels.qqbot.app_id = Some("a".into());
+        config.channels.qqbot.app_id_env = Some("SOME_ENV".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("app_id"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.channels.qqbot.client_secret = Some("s".into());
+        config.channels.qqbot.client_secret_env = Some("SOME_ENV".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("client_secret"), "{err:#}");
+
+        let mut config = valid_config(dir.path());
+        config.channels.qqbot.app_id = Some(" ".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("app_id"), "{err:#}");
+    }
+
+    #[test]
+    fn enabled_qq_requires_resolvable_credentials() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        set_env("ACPCAW_TEST_QQ_APP", None);
+        set_env("ACPCAW_TEST_QQ_SECRET", None);
+
+        let mut config = valid_config(dir.path());
+        config.channels.qqbot.enabled = true;
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("app_id"), "{err:#}");
+
+        config.channels.qqbot.app_id = Some("app-1".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("client_secret"), "{err:#}");
+
+        config.channels.qqbot.app_id = None;
+        config.channels.qqbot.app_id_env = Some("ACPCAW_TEST_QQ_APP".into());
+        config.channels.qqbot.client_secret_env = Some("ACPCAW_TEST_QQ_SECRET".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("ACPCAW_TEST_QQ_APP"), "{err:#}");
+        assert!(format!("{err:#}").contains("app_id_env"), "{err:#}");
+
+        set_env("ACPCAW_TEST_QQ_APP", Some("app-1"));
+        set_env("ACPCAW_TEST_QQ_SECRET", Some("secret-1"));
+        config.validate().unwrap();
+        set_env("ACPCAW_TEST_QQ_APP", None);
+        set_env("ACPCAW_TEST_QQ_SECRET", None);
+
+        // Literal credentials also satisfy an enabled channel.
+        let mut config = valid_config(dir.path());
+        config.channels.qqbot.enabled = true;
+        config.channels.qqbot.app_id = Some("app-1".into());
+        config.channels.qqbot.client_secret = Some("secret-1".into());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn enabled_weixin_needs_token_or_saved_login() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        set_env("ACPCAW_TEST_WX_TOKEN", None);
+
+        // No token and no saved login: rejected.
+        let mut config = valid_config(dir.path());
+        config.channels.weixin.enabled = true;
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("weixin"), "{err:#}");
+
+        // Saved login satisfies it when the account selector matches.
+        write_saved_credentials(&config, "acct-1");
+        config.validate().unwrap();
+        config.channels.weixin.account_id = Some("acct-1".into());
+        config.validate().unwrap();
+        config.channels.weixin.account_id = Some("other".into());
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("account_id"), "{err:#}");
+        config.channels.weixin.account_id = None;
+
+        // A malformed saved file is reported, not silently ignored.
+        fs::write(config.state_dir.join("weixin-credentials.json"), "not json").unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("malformed"), "{err:#}");
+
+        // An explicit token_env does not need the saved login, but the
+        // environment variable must exist.
+        let mut config = valid_config(dir.path());
+        config.channels.weixin.enabled = true;
+        config.channels.weixin.token_env = Some("ACPCAW_TEST_WX_TOKEN".into());
+        let err = config.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ACPCAW_TEST_WX_TOKEN"),
+            "{err:#}"
+        );
+        set_env("ACPCAW_TEST_WX_TOKEN", Some("tok"));
+        config.validate().unwrap();
+        set_env("ACPCAW_TEST_WX_TOKEN", None);
+    }
+
+    #[test]
+    fn secret_resolution_helpers() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        set_env("ACPCAW_TEST_RESOLVE", Some("from-env"));
+
+        let literal = Some("from-literal".to_string());
+        assert_eq!(
+            resolve_secret(&literal, &None, "f", "f_env").unwrap(),
+            Some("from-literal".to_string())
+        );
+        assert_eq!(
+            resolve_secret(&None, &Some("ACPCAW_TEST_RESOLVE".into()), "f", "f_env").unwrap(),
+            Some("from-env".to_string())
+        );
+        assert_eq!(resolve_secret(&None, &None, "f", "f_env").unwrap(), None);
+
+        let err = resolve_secret(
+            &Some("x".into()),
+            &Some("ACPCAW_TEST_RESOLVE".into()),
+            "f",
+            "f_env",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("mutually exclusive"), "{err:#}");
+
+        set_env("ACPCAW_TEST_RESOLVE", None);
+        let err =
+            resolve_secret(&None, &Some("ACPCAW_TEST_RESOLVE".into()), "f", "f_env").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ACPCAW_TEST_RESOLVE"),
+            "{err:#}"
+        );
+        // The error must not leak any secret value.
+        assert!(!format!("{err:#}").contains("from-env"), "{err:#}");
+    }
 }
