@@ -44,7 +44,15 @@ impl Config {
         let content = fs::read_to_string(path)
             .with_context(|| format!("failed to read config file `{}`", path.display()))?;
         let mut config: Config = toml::from_str(&content)
+            .map_err(|mut e: toml::de::Error| {
+                // Keep the field path, not the source line (possibly a secret).
+                e.set_input(None);
+                e
+            })
             .with_context(|| format!("failed to parse config file `{}`", path.display()))?;
+        if config.state_dir.as_os_str().is_empty() {
+            bail!("state_dir: must not be empty");
+        }
         config.state_dir = resolve_config_path(path, &config.state_dir)?;
         for agent in &mut config.agents {
             agent.home_dir = resolve_config_path(path, &agent.home_dir)?;
@@ -320,7 +328,7 @@ fn resolve_secret(
         (Some(value), None) => Ok(Some(value.clone())),
         (None, Some(name)) => match env::var(name) {
             Ok(value) => {
-                if value.is_empty() {
+                if value.trim().is_empty() {
                     bail!("{env_field}: environment variable `{name}` is empty");
                 }
                 Ok(Some(value))
@@ -337,11 +345,18 @@ fn resolve_secret(
     }
 }
 
-fn validate_http_url(value: &str, field: &str) -> Result<()> {
+pub(crate) fn validate_http_url(value: &str, field: &str) -> Result<()> {
     let url = reqwest::Url::parse(value)
         .map_err(|e| anyhow::anyhow!("{field}: invalid URL `{value}`: {e}"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
         bail!("{field}: URL scheme must be http or https, got `{value}`");
+    }
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("{field}: base URL cannot contain credentials, query or fragment");
     }
     match url.host_str() {
         Some(host) if !host.is_empty() => Ok(()),
@@ -380,6 +395,9 @@ fn validate_saved_weixin_credentials(
             "channels.weixin: saved credentials at `{}` are incomplete",
             path.display()
         );
+    }
+    if let Some(url) = &saved.base_url {
+        validate_http_url(url, "channels.weixin: saved base_url")?;
     }
     if account_selector.is_some_and(|selector| selector != saved.account_id) {
         bail!("channels.weixin.account_id: selector does not match the saved credentials account");
@@ -546,6 +564,9 @@ fn config_base_dir(path: &Path) -> Result<PathBuf> {
 }
 
 fn resolve_config_path(config_path: &Path, raw: &Path) -> Result<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        return Ok(PathBuf::new());
+    }
     let expanded = expand_tilde(raw)?;
     let resolved = if expanded.is_absolute() {
         expanded
@@ -631,12 +652,24 @@ impl WeixinConfig {
     /// Returns `None` when neither is configured, meaning the saved login
     /// should be used. Shared with the M3 channel implementation.
     pub fn resolved_token(&self) -> Result<Option<String>> {
-        resolve_secret(
+        let token = resolve_secret(
             &self.token,
             &self.token_env,
             "channels.weixin.token",
             "channels.weixin.token_env",
-        )
+        )?;
+        if let Some(value) = &token {
+            if self
+                .account_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                bail!("channels.weixin.account_id: required with an explicit token");
+            }
+            reqwest::header::HeaderValue::from_str(value)
+                .context("channels.weixin.token: invalid header value")?;
+        }
+        Ok(token)
     }
 }
 
@@ -1222,6 +1255,14 @@ mod tests {
             "{err:#}"
         );
         set_env("ACPCAW_TEST_WX_TOKEN", Some("tok"));
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("account_id")
+        );
+        config.channels.weixin.account_id = Some("acct-1".into());
         config.validate().unwrap();
         set_env("ACPCAW_TEST_WX_TOKEN", None);
     }

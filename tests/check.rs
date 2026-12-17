@@ -1,5 +1,7 @@
 //! CLI-level tests for the `check` subcommand (Milestone M1).
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -185,26 +187,50 @@ fn run_requires_at_least_one_enabled_channel() {
     );
 }
 
-#[test]
-fn weixin_login_is_independent_of_agent_validation() {
+#[tokio::test]
+async fn weixin_login_is_independent_of_agent_validation() {
+    use serde_json::json;
+    let http = support::Http::bind().await;
     let dir = tempfile::tempdir().unwrap();
     // The agent workspace and binary do not exist, but login bootstrap must
     // not care: it needs only a valid base URL and a writable state dir.
     let body = format!(
         "state_dir = \"{}\"\n\
          [[agents]]\n\
-         name = \"a\"\nhome_dir = \"{}\"\ncommand = [\"/definitely/missing/bin\"]\n",
+         name = \"a\"\nhome_dir = \"{}\"\ncommand = [\"/definitely/missing/bin\"]\n\
+         [channels.weixin]\nbase_url = \"{}\"\n",
         dir.path().join("state").display(),
-        dir.path().join("missing-home").display()
+        dir.path().join("missing-home").display(),
+        http.url
     );
     let path = dir.path().join("acpclaw.toml");
     fs::write(&path, body).unwrap();
 
-    let output = run_cli(&["weixin-login", "--config", path.to_str().unwrap()]);
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_acpclaw"));
+    cmd.arg("weixin-login")
+        .arg("--config")
+        .arg(path)
+        .kill_on_drop(true);
+    let server = async {
+        let req = http
+            .expect("GET /ilink/bot/get_bot_qrcode?bot_type=3")
+            .await;
+        assert!(req.body.is_null());
+        assert!(!req.headers.contains_key("authorization"));
+        req.reply(
+            200,
+            json!({"qrcode":"ticket","qrcode_img_content":"https://example.org/qr"}),
+        )
+        .await;
+        http.expect("GET /ilink/bot/get_qrcode_status?qrcode=ticket").await
+            .reply(200,json!({"status":"confirmed","bot_token":"private-token","ilink_bot_id":"id","ilink_user_id":"user"})).await;
+    };
+    let (output, ()) = support::bounded(async { tokio::join!(cmd.output(), server) }).await;
+    let output = output.unwrap();
     let text = combined(&output);
-    // M1 stops at the M3 stub, but crucially without any agent error.
-    assert!(!output.status.success());
-    assert!(text.contains("pending M3"), "{text}");
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("https://example.org/qr"), "{text}");
+    assert!(!text.contains("private-token"), "{text}");
     assert!(!text.contains("home_dir"), "{text}");
     assert!(dir.path().join("state").is_dir());
 }
@@ -228,4 +254,16 @@ fn weixin_login_rejects_a_bad_base_url_before_writing_state() {
     assert!(!output.status.success());
     assert!(text.contains("base_url"), "{text}");
     assert!(!dir.path().join("state").exists());
+}
+
+#[test]
+fn readme_configuration_parses() {
+    let example = include_str!("../README.md")
+        .split_once("```toml\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    toml::from_str::<acpclaw::config::Config>(example).unwrap();
 }

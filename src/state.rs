@@ -66,10 +66,10 @@ struct JsonStore {
     sessions_path: PathBuf,
     credentials_path: PathBuf,
     sync_path: PathBuf,
-    inner: Mutex<Inner>,
-    sessions_write: tokio::sync::Mutex<()>,
-    credentials_write: tokio::sync::Mutex<()>,
-    sync_write: tokio::sync::Mutex<()>,
+    inner: Arc<Mutex<Inner>>,
+    sessions_write: Arc<tokio::sync::Mutex<()>>,
+    credentials_write: Arc<tokio::sync::Mutex<()>>,
+    sync_write: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl JsonStore {
@@ -107,14 +107,14 @@ pub async fn open(state_dir: &Path) -> Result<Arc<dyn StateStore>> {
         sessions_path,
         credentials_path,
         sync_path,
-        inner: Mutex::new(Inner {
+        inner: Arc::new(Mutex::new(Inner {
             sessions,
             credentials,
             sync,
-        }),
-        sessions_write: tokio::sync::Mutex::new(()),
-        credentials_write: tokio::sync::Mutex::new(()),
-        sync_write: tokio::sync::Mutex::new(()),
+        })),
+        sessions_write: Default::default(),
+        credentials_write: Default::default(),
+        sync_write: Default::default(),
     }))
 }
 
@@ -165,14 +165,27 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Write `content` to `path` atomically: unique temp file in the same
 /// directory, sync, rename, sync the directory. Runs on a blocking thread.
-async fn write_atomic(path: PathBuf, content: String) -> Result<()> {
+async fn write_atomic(
+    path: PathBuf,
+    content: String,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    inner: Arc<Mutex<Inner>>,
+    publish: impl FnOnce(&mut Inner) + Send + 'static,
+) -> Result<()> {
     let dir = path
         .parent()
         .map(Path::to_path_buf)
         .context("state file path has no parent directory")?;
-    tokio::task::spawn_blocking(move || write_atomic_blocking(&dir, &path, &content))
-        .await
-        .map_err(|e| anyhow::anyhow!("state write task failed: {e}"))?
+    // Dropping a turn future cannot cancel a blocking write. Keep the file
+    // lock through publication even if the caller goes away during shutdown.
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        write_atomic_blocking(&dir, &path, &content)?;
+        publish(&mut inner.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("state write task failed: {e}"))?
 }
 
 fn write_atomic_blocking(dir: &Path, path: &Path, content: &str) -> Result<()> {
@@ -256,7 +269,7 @@ impl StateStore for JsonStore {
 
     fn save_session(&self, record: SessionRecord) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let _guard = self.sessions_write.lock().await;
+            let guard = self.sessions_write.clone().lock_owned().await;
             let mut next = self.lock_inner().sessions.clone();
             match next.iter_mut().find(|r| r.key == record.key) {
                 Some(slot) => slot.session_id = record.session_id.clone(),
@@ -265,9 +278,14 @@ impl StateStore for JsonStore {
             let mut content =
                 serde_json::to_string_pretty(&next).context("cannot serialize sessions")?;
             content.push('\n');
-            write_atomic(self.sessions_path.clone(), content).await?;
-            self.lock_inner().sessions = next;
-            Ok(())
+            write_atomic(
+                self.sessions_path.clone(),
+                content,
+                guard,
+                self.inner.clone(),
+                move |s| s.sessions = next,
+            )
+            .await
         })
     }
 
@@ -277,13 +295,18 @@ impl StateStore for JsonStore {
 
     fn save_credentials(&self, value: WeixinCredentials) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let _guard = self.credentials_write.lock().await;
+            let guard = self.credentials_write.clone().lock_owned().await;
             let mut content =
                 serde_json::to_string_pretty(&value).context("cannot serialize credentials")?;
             content.push('\n');
-            write_atomic(self.credentials_path.clone(), content).await?;
-            self.lock_inner().credentials = Some(value);
-            Ok(())
+            write_atomic(
+                self.credentials_path.clone(),
+                content,
+                guard,
+                self.inner.clone(),
+                move |s| s.credentials = Some(value),
+            )
+            .await
         })
     }
 
@@ -297,15 +320,20 @@ impl StateStore for JsonStore {
             if account_id.trim().is_empty() {
                 bail!("sync: account_id must not be blank");
             }
-            let _guard = self.sync_write.lock().await;
+            let guard = self.sync_write.clone().lock_owned().await;
             let mut next = self.lock_inner().sync.clone();
             next.insert(account_id.clone(), value);
             let mut content = serde_json::to_string_pretty(&next)
                 .context("cannot serialize weixin sync state")?;
             content.push('\n');
-            write_atomic(self.sync_path.clone(), content).await?;
-            self.lock_inner().sync = next;
-            Ok(())
+            write_atomic(
+                self.sync_path.clone(),
+                content,
+                guard,
+                self.inner.clone(),
+                move |s| s.sync = next,
+            )
+            .await
         })
     }
 }

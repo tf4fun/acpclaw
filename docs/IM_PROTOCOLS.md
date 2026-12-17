@@ -22,7 +22,7 @@ This document captures the exact, verified wire formats for the two supported IM
 - **Common POST Body Wrapper**: Every POST JSON payload includes `"base_info": {"channel_version": "2.2.0"}`.
 
 ### 1.1 QR Login (`acpclaw weixin-login`)
-1. `GET /ilink/bot/get_bot_qrcode` (with `iLink-App-Id` and `iLink-App-ClientVersion` headers)
+1. `GET /ilink/bot/get_bot_qrcode?bot_type=3` (with `iLink-App-Id` and `iLink-App-ClientVersion` headers; see Tencent's `@tencent-weixin/openclaw-weixin` 2.1.10 GET flow)
    - Response contains `qrcode` (ticket) and `qrcode_img_content` (URL to encode as QR).
 2. Poll `GET /ilink/bot/get_qrcode_status?qrcode=<ticket>` (timeout ~35s)
    - Status values: `wait`, `scaned`, `expired`, `confirmed`.
@@ -110,7 +110,8 @@ This document captures the exact, verified wire formats for the two supported IM
      }
      ```
      *(Note: `(1 << 25) | (1 << 30) | (1 << 12) | (1 << 26) = 1174409216` covers `GROUP_AND_C2C_EVENT`, `PUBLIC_GUILD_MESSAGES`, `DIRECT_MESSAGE`, `INTERACTION`. For minimal DM + Group @bot, `(1 << 25)` is `33554432`.)*
-   - Receive `op: 0` (Dispatch) with `s` (update `last_seq`), `t` (event type), `d` (payload):
+    - [Resume](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/interface-framework/event-emit.html): `{"op":6,"d":{"token":"QQBot <access_token>","session_id":"<session_id>","seq":42}}` using the last dispatch sequence.
+    - Receive `op: 0` (Dispatch) with `s` (update `last_seq`), `t` (event type), `d` (payload):
      - `READY`: save `d.session_id`.
      - `C2C_MESSAGE_CREATE`: DM message. `d.id` (msg_id), `d.content`, `d.author.user_openid` (peer_id & chat_id).
      - `GROUP_AT_MESSAGE_CREATE`: Group @mention. `d.id` (msg_id), `d.content` (trim leading whitespace/mention), `d.group_openid` (chat_id), `d.author.member_openid` (peer_id).

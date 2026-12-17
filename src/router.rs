@@ -265,9 +265,9 @@ impl RouterShared {
     }
 
     fn mark_pickup(&self, key: &TurnKey) {
-        let handle = self.lock_queues().get(key).cloned();
-        if let Some(handle) = handle {
-            decrement_waiting(&handle);
+        let queues = self.lock_queues();
+        if let Some(handle) = queues.get(key) {
+            decrement_waiting(handle);
             handle.active.store(true, Ordering::SeqCst);
         }
     }
@@ -313,7 +313,7 @@ fn enqueue(
             let handle = match queues.get(&job.turn) {
                 Some(handle) => Arc::clone(handle),
                 None => {
-                    let (tx, rx) = mpsc::channel(QUEUE_WAITING_CAPACITY);
+                    let (tx, rx) = mpsc::channel(QUEUE_WAITING_CAPACITY + 1);
                     let handle = Arc::new(QueueHandle {
                         tx,
                         waiting: AtomicUsize::new(0),
@@ -338,6 +338,10 @@ fn enqueue(
                     queues.remove(&job.turn);
                 }
                 Action::Retry
+            } else if handle.active.load(Ordering::SeqCst)
+                && handle.waiting.load(Ordering::SeqCst) >= QUEUE_WAITING_CAPACITY
+            {
+                Action::Busy
             } else {
                 handle.waiting.fetch_add(1, Ordering::SeqCst);
                 match handle.tx.try_send(job.clone()) {
@@ -738,6 +742,11 @@ impl Router for RouterImpl {
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
+                    Some(joined) = joinset.join_next(), if !joinset.is_empty() => {
+                        if let Err(error) = joined {
+                            tracing::warn!(%error, "router queue task failed");
+                        }
+                    }
                     maybe = inbound.recv() => {
                         let Some(message) = maybe else {
                             break;

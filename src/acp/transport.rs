@@ -19,6 +19,7 @@ use futures::stream;
 use futures::{Stream, StreamExt};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(1);
 
@@ -32,6 +33,7 @@ pub(crate) struct StdioTransport {
     /// Filled with the child's pid as soon as it is spawned so the worker
     /// status can report a live pid even while `initialize` is in flight.
     pid_slot: Arc<Mutex<Option<u32>>>,
+    close_stdin: CancellationToken,
 }
 
 impl StdioTransport {
@@ -42,6 +44,7 @@ impl StdioTransport {
         env: BTreeMap<String, String>,
         cwd: PathBuf,
         pid_slot: Arc<Mutex<Option<u32>>>,
+        close_stdin: CancellationToken,
     ) -> Self {
         Self {
             agent_name,
@@ -50,6 +53,7 @@ impl StdioTransport {
             env,
             cwd,
             pid_slot,
+            close_stdin,
         }
     }
 }
@@ -136,7 +140,18 @@ impl StdioTransport {
         });
         let (channel, protocol) =
             ConnectTo::<Client>::into_channel_and_future(Lines::new(outgoing, incoming));
+        let output = channel.tx.clone();
         let protocol = async move {
+            let protocol = async move {
+                tokio::pin!(protocol);
+                tokio::select! {
+                    result = &mut protocol => return result,
+                    _ = self.close_stdin.cancelled() => output.close_channel(),
+                }
+                // Drain queued frames and drop the stdin sink while the SDK
+                // still processes the child's final responses.
+                protocol.await
+            };
             let protocol = pin!(protocol);
             let stdout_future = pin!(stdout_future);
             match select(protocol, stdout_future).await {

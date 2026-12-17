@@ -163,7 +163,6 @@ struct SessionSlot {
     session_id: Option<SessionId>,
     prompting: bool,
     cancelled: bool,
-    prompt_generation: Option<u64>,
     prompt_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -173,7 +172,6 @@ impl SessionSlot {
             session_id: None,
             prompting: false,
             cancelled: false,
-            prompt_generation: None,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -182,6 +180,7 @@ impl SessionSlot {
 struct Inner {
     phase: WorkerPhase,
     started_at: Option<Instant>,
+    ready_at: Option<Instant>,
     generation: u64,
     connection: Option<ConnectionTo<Agent>>,
     load_supported: bool,
@@ -220,6 +219,7 @@ impl Shared {
             inner: Mutex::new(Inner {
                 phase: WorkerPhase::Starting,
                 started_at: None,
+                ready_at: None,
                 generation: 0,
                 connection: None,
                 load_supported: false,
@@ -261,33 +261,8 @@ impl Shared {
         // `session/load` (or stray output) and is deliberately ignored.
     }
 
-    fn register_collector(&self, session_id: SessionId) -> Arc<Mutex<String>> {
-        let collector = Arc::new(Mutex::new(String::new()));
-        self.lock_inner()
-            .collectors
-            .insert(session_id, Arc::clone(&collector));
-        collector
-    }
-
-    fn remove_collector(&self, session_id: &SessionId, collector: &Arc<Mutex<String>>) {
-        let mut inner = self.lock_inner();
-        if inner
-            .collectors
-            .get(session_id)
-            .is_some_and(|current| Arc::ptr_eq(current, collector))
-        {
-            inner.collectors.remove(session_id);
-        }
-    }
-
     fn prompting_sessions(&self) -> Vec<SessionId> {
-        let inner = self.lock_inner();
-        inner
-            .sessions
-            .values()
-            .filter(|slot| slot.prompting)
-            .filter_map(|slot| slot.session_id.clone())
-            .collect()
+        self.lock_inner().collectors.keys().cloned().collect()
     }
 
     /// Discard everything bound to the finished child generation: the
@@ -302,10 +277,10 @@ impl Shared {
             slot.session_id = None;
             slot.prompting = false;
             slot.cancelled = false;
-            slot.prompt_generation = None;
         }
         inner.phase = phase;
         inner.started_at = None;
+        inner.ready_at = None;
         drop(inner);
         self.ready.notify_waiters();
     }
@@ -488,29 +463,9 @@ impl Supervisor {
 
     fn mark_prompting(&self, chat: &ChatKey) {
         let mut inner = self.shared.lock_inner();
-        let generation = inner.generation;
         let slot = inner.slot(chat);
         slot.prompting = true;
         slot.cancelled = false;
-        slot.prompt_generation = Some(generation);
-    }
-
-    fn clear_prompting(&self, chat: &ChatKey) {
-        let mut inner = self.shared.lock_inner();
-        if let Some(slot) = inner.sessions.get_mut(chat) {
-            slot.prompting = false;
-            slot.cancelled = false;
-            slot.prompt_generation = None;
-        }
-    }
-
-    fn slot_cancelled(&self, chat: &ChatKey) -> bool {
-        let inner = self.shared.lock_inner();
-        inner
-            .sessions
-            .get(chat)
-            .map(|slot| slot.cancelled)
-            .unwrap_or(false)
     }
 
     async fn prompt_inner(&self, chat: ChatKey, text: String) -> Result<TurnResult> {
@@ -528,47 +483,55 @@ impl Supervisor {
             match self.ensure_session(chat.clone(), false).await {
                 Ok(established) => established,
                 Err(error) => {
-                    self.clear_prompting(&chat);
+                    self.shared.lock_inner().slot(&chat).prompting = false;
                     return Err(error);
                 }
             };
 
-        // A cancel that landed while the session was being established (or
-        // right at entry) aborts the turn before any prompt is sent.
-        if self.slot_cancelled(&chat) {
-            self.clear_prompting(&chat);
-            return Ok(TurnResult::Cancelled);
-        }
-        {
-            let mut inner = self.shared.lock_inner();
-            let slot = inner.slot(&chat);
-            slot.prompting = true;
-            slot.prompt_generation = Some(generation);
-        }
-
         // Register the collector by session before `session/prompt` so
         // chunks streamed while the request is pending are captured in
         // order, and only live agent text chunks are appended.
-        let collector = self.shared.register_collector(session_id.clone());
+        let collector = Arc::new(Mutex::new(String::new()));
         let request = PromptRequest::new(
             session_id.clone(),
             vec![ContentBlock::Text(TextContent::new(text))],
         );
-        let response = connection.send_request(request).block_task().await;
-        let collected = {
-            let buffer = collector.lock().unwrap_or_else(|e| e.into_inner());
-            buffer.clone()
+        // Order the synchronous SDK enqueue with /stop. Otherwise cancel
+        // can overtake the prompt between the flag check and send_request.
+        let pending = {
+            let mut inner = self.shared.lock_inner();
+            if inner.generation != generation || inner.connection.is_none() {
+                bail!("worker restarted before prompt");
+            }
+            let slot = inner.slot(&chat);
+            if slot.cancelled || self.shared.shutdown.is_cancelled() {
+                slot.prompting = false;
+                return Ok(TurnResult::Cancelled);
+            }
+            slot.prompting = true;
+            inner
+                .collectors
+                .insert(session_id.clone(), collector.clone());
+            connection.send_request(request)
         };
-        self.shared.remove_collector(&session_id, &collector);
-        let cancelled = self.slot_cancelled(&chat);
-        self.clear_prompting(&chat);
+        let response = pending.block_task().await;
+        let cancelled = {
+            let mut inner = self.shared.lock_inner();
+            if inner.generation == generation {
+                inner.collectors.remove(&session_id);
+            }
+            let slot = inner.slot(&chat);
+            slot.prompting = false;
+            std::mem::take(&mut slot.cancelled)
+        };
 
         match response {
             Ok(response) => {
                 if cancelled || response.stop_reason == StopReason::Cancelled {
                     Ok(TurnResult::Cancelled)
                 } else {
-                    Ok(TurnResult::Completed(collected))
+                    let mut buffer = collector.lock().unwrap_or_else(|e| e.into_inner());
+                    Ok(TurnResult::Completed(std::mem::take(&mut *buffer)))
                 }
             }
             Err(error) => {
@@ -591,9 +554,9 @@ impl Supervisor {
     async fn cancel_inner(&self, chat: ChatKey) -> Result<bool> {
         // Separate control path: never waits for the per-chat prompt lock
         // or for readiness; it only marks the slot and notifies the agent.
-        let (connection, session_id) = {
-            let mut inner = self.shared.lock_inner();
-            let connection = inner.connection.clone();
+        let mut inner = self.shared.lock_inner();
+        let connection = inner.connection.clone();
+        let session_id = {
             let Some(slot) = inner.sessions.get_mut(&chat) else {
                 return Ok(false);
             };
@@ -601,7 +564,9 @@ impl Supervisor {
                 return Ok(false);
             }
             slot.cancelled = true;
-            (connection, slot.session_id.clone())
+            slot.session_id
+                .clone()
+                .filter(|id| inner.collectors.contains_key(id))
         };
         if let (Some(connection), Some(session_id)) = (connection, session_id) {
             connection
@@ -722,6 +687,7 @@ async fn run_generation(shared: Arc<Shared>, generation: u64) -> Result<()> {
     if config.command.is_empty() {
         bail!("agent `{}` has an empty command", config.name);
     }
+    let close_stdin = CancellationToken::new();
     let transport = StdioTransport::new(
         config.name.clone(),
         config.command[0].clone(),
@@ -729,6 +695,7 @@ async fn run_generation(shared: Arc<Shared>, generation: u64) -> Result<()> {
         config.env.clone(),
         shared.cwd.clone(),
         Arc::clone(&shared.pid_slot),
+        close_stdin.clone(),
     );
 
     let dispatch_shared = Arc::downgrade(&shared);
@@ -748,7 +715,19 @@ async fn run_generation(shared: Arc<Shared>, generation: u64) -> Result<()> {
             agent_client_protocol::on_receive_dispatch!(),
         )
         .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
+            let drain = async {
+                // send_notification queues into the SDK outgoing actor.
+                // Give it a poll before sealing the transport's write half.
+                tokio::task::yield_now().await;
+                close_stdin.cancel();
+                let _ = tokio::time::timeout(
+                    super::transport::SHUTDOWN_GRACE_PERIOD,
+                    connection.incoming_closed(),
+                )
+                .await;
+            };
             if foreground_shared.shutdown.is_cancelled() {
+                drain.await;
                 return Ok(());
             }
             let initialize = InitializeRequest::new(ProtocolVersion::V1).client_info(
@@ -758,7 +737,10 @@ async fn run_generation(shared: Arc<Shared>, generation: u64) -> Result<()> {
             tokio::pin!(request);
             let response = tokio::select! {
                 biased;
-                _ = foreground_shared.shutdown.cancelled() => return Ok(()),
+                _ = foreground_shared.shutdown.cancelled() => {
+                    drain.await;
+                    return Ok(());
+                },
                 response = &mut request => response?,
             };
             if response.protocol_version != ProtocolVersion::V1 {
@@ -773,7 +755,10 @@ async fn run_generation(shared: Arc<Shared>, generation: u64) -> Result<()> {
                     inner.connection = Some(connection.clone());
                     inner.load_supported = response.agent_capabilities.load_session;
                     inner.phase = WorkerPhase::Ready;
-                    inner.started_at = Some(Instant::now());
+                    inner.ready_at = Some(Instant::now());
+                    // `started_at` was stamped by the supervisor when this
+                    // generation began, so uptime covers the whole child
+                    // lifetime, including startup.
                 }
             }
             foreground_shared.ready.notify_waiters();
@@ -787,6 +772,7 @@ async fn run_generation(shared: Arc<Shared>, generation: u64) -> Result<()> {
                     for session_id in foreground_shared.prompting_sessions() {
                         let _ = connection.send_notification(CancelNotification::new(session_id));
                     }
+                    drain.await;
                     Ok(())
                 }
                 _ = connection.incoming_closed() => Ok(()),
@@ -869,9 +855,15 @@ async fn run_supervisor(shared: Arc<Shared>) {
                 );
             }
         }
+        let healthy_for = shared
+            .lock_inner()
+            .ready_at
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
         shared.clear_generation(WorkerPhase::Backoff);
+        kill_and_reap(pid).await;
 
-        let delay = restart_delay(backoff, generation_started.elapsed());
+        let delay = restart_delay(backoff, healthy_for);
         tokio::select! {
             biased;
             _ = shared.shutdown.cancelled() => {
@@ -880,7 +872,7 @@ async fn run_supervisor(shared: Arc<Shared>) {
             }
             _ = tokio::time::sleep(delay) => {}
         }
-        backoff = next_backoff(restart_delay(backoff, generation_started.elapsed()));
+        backoff = next_backoff(delay);
     }
     {
         let mut inner = shared.lock_inner();
@@ -952,7 +944,7 @@ pub(super) async fn start_pool(
     state: Arc<dyn StateStore>,
 ) -> Result<Arc<dyn WorkerPool>> {
     let mut map: HashMap<String, Arc<dyn ResidentWorker>> = HashMap::new();
-    let mut supervisors = Vec::new();
+    let mut pending = Vec::new();
     for agent in agents {
         if agent.command.is_empty() {
             bail!("agent `{}` has an empty command", agent.name);
@@ -964,7 +956,12 @@ pub(super) async fn start_pool(
         if map.insert(agent.name.clone(), worker).is_some() {
             bail!("duplicate agent `{}`", agent.name);
         }
-        // Supervisors start their child immediately, before any message.
+        pending.push(shared);
+    }
+    // Validate the entire pool before spawning, so an invalid later entry
+    // cannot leave earlier supervisors running without a pool handle.
+    let mut supervisors = Vec::new();
+    for shared in pending {
         let task = tokio::spawn(run_supervisor(Arc::clone(&shared)));
         supervisors.push(SupervisorRef {
             shared,
