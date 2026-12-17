@@ -6,6 +6,7 @@ default_agent = "personal"
 name = "personal"
 home_dir = "~/agents/personal"
 command = ["opencode", "acp"]
+session_scope = "per_chat" # "shared" for one conversation across all routed chats
 permission_mode = "auto_approve" # or "deny_all"
 # model = "provider/model"
 # env = { EXAMPLE = "value" }
@@ -26,3 +27,12 @@ app_id_env = "QQ_APP_ID"
 client_secret_env = "QQ_CLIENT_SECRET"
 default_agent = "personal"
 allow_from = ["user-openid", "member-openid"]
+
+# Enable the delivery channel and replace the target before uncommenting.
+# [[schedules]]
+# name = "morning"
+# agent = "personal"
+# cron = "0 8 * * 1-5" # UTC; alternatively use every_secs = 3600
+# prompt = "Summarize today's priorities from MEMORY.md."
+# deliver = { channel = "weixin", chat_type = "dm", chat_id = "peer@im.wechat" }
+# gate_command = ["test", "-s", "MEMORY.md"] # optional, runs in home_dir

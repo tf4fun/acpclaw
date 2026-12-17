@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use crate::acp::{TurnResult, WorkerPhase, WorkerPool};
 use crate::channels::Channel;
 use crate::config::Config;
+use crate::scheduler;
 use crate::types::{
-    ChannelKind, InboundMessage, OutboundMessage, ReplyContext, SlashCommand, TurnKey,
+    ChannelKind, ChatKey, InboundMessage, OutboundMessage, ReplyContext, SlashCommand, TurnKey,
 };
 
 const DEDUP_TTL: Duration = Duration::from_secs(600);
@@ -29,15 +30,10 @@ const QUEUE_WAITING_CAPACITY: usize = 32;
 /// `default_agent`, then the global `default_agent`. Channel enablement,
 /// the `allow_from` allowlist, empty-text handling and deduplication are
 /// admission checks enforced by the router loop, not by this helper. Two
-/// senders in one group resolve to the same `TurnKey` because the chat key
-/// (not the peer) is embedded in the result.
+/// senders in one group resolve to the same `TurnKey` for a given agent.
+/// Shared scope also folds different chats into that agent's queue.
 pub fn route(config: &Config, message: &InboundMessage) -> Result<Option<TurnKey>> {
-    let make = |agent: &str| {
-        Some(TurnKey {
-            agent: agent.to_string(),
-            chat: message.chat.clone(),
-        })
-    };
+    let make = |agent: &str| Some(turn_key(config, agent, &message.chat));
     for agent in &config.agents {
         for route in &agent.routes {
             if route.channel == message.chat.channel
@@ -69,13 +65,30 @@ pub fn route(config: &Config, message: &InboundMessage) -> Result<Option<TurnKey
     Ok(None)
 }
 
-/// Match an exact (after trimming) built-in slash command.
+fn turn_key(config: &Config, agent: &str, chat: &ChatKey) -> TurnKey {
+    let scope = config
+        .agents
+        .iter()
+        .find(|a| a.name == agent)
+        .map(|a| a.session_scope)
+        .unwrap_or_default();
+    TurnKey {
+        agent: agent.into(),
+        chat: scope.key(chat.clone()),
+    }
+}
+
 pub fn parse_command(text: &str) -> Option<SlashCommand> {
     match text.trim() {
         "/new" => Some(SlashCommand::New),
         "/stop" => Some(SlashCommand::Stop),
         "/status" => Some(SlashCommand::Status),
-        _ => None,
+        "/jobs" => Some(SlashCommand::Jobs),
+        "/model" => Some(SlashCommand::Model(None)),
+        other => match other.split_once(char::is_whitespace) {
+            Some(("/model", id)) => Some(SlashCommand::Model(Some(id.trim().into()))),
+            _ => None,
+        },
     }
 }
 
@@ -202,12 +215,15 @@ pub trait Router: Send {
 #[derive(Clone)]
 enum JobKind {
     Prompt(String),
+    Model(Option<String>),
     NewSession,
 }
 
 #[derive(Clone)]
 struct Job {
     turn: TurnKey,
+    chat: ChatKey,
+    schedule: Option<Arc<scheduler::Status>>,
     kind: JobKind,
     /// Reply context template for outbound chunks (QQ `msg_seq` is
     /// overwritten per chunk during delivery).
@@ -246,6 +262,7 @@ fn decrement_waiting(handle: &QueueHandle) {
 }
 
 struct RouterShared {
+    statuses: Vec<Arc<scheduler::Status>>,
     config: Arc<Config>,
     workers: Arc<dyn WorkerPool>,
     channels: HashMap<ChannelKind, Arc<dyn Channel>>,
@@ -397,13 +414,14 @@ async fn deliver_text(
     base: &ReplyContext,
     text: &str,
     shutdown: &CancellationToken,
-) {
+) -> bool {
     let parts = chunks(text, channel.max_chars());
     for (index, chunk) in parts.iter().enumerate() {
         if shutdown.is_cancelled() {
-            return;
+            return false;
         }
         let reply_context = match base {
+            ReplyContext::Proactive => ReplyContext::Proactive,
             ReplyContext::Weixin { context_token } => ReplyContext::Weixin {
                 context_token: context_token.clone(),
             },
@@ -423,7 +441,7 @@ async fn deliver_text(
             result = channel.send(outbound) => Some(result),
         };
         let Some(result) = result else {
-            return;
+            return false;
         };
         if let Err(error) = result {
             tracing::warn!(
@@ -432,14 +450,34 @@ async fn deliver_text(
                 error = %error,
                 "failed to deliver reply; dropping remaining chunks"
             );
-            return;
+            return false;
         }
+    }
+    true
+}
+
+async fn typing(job: &Job, active: bool) {
+    if job.schedule.is_some() {
+        return;
+    }
+    let send = job
+        .channel
+        .send_typing(&job.chat, Some(&job.reply_base), active);
+    if tokio::time::timeout(Duration::from_secs(2), send)
+        .await
+        .is_err()
+    {
+        tracing::debug!(active, "typing indicator timed out");
     }
 }
 
-async fn execute_job(shared: &Arc<RouterShared>, job: Job, shutdown: &CancellationToken) {
+async fn execute_job(
+    shared: &Arc<RouterShared>,
+    job: Job,
+    shutdown: &CancellationToken,
+) -> &'static str {
     let channel = Arc::clone(&job.channel);
-    let chat = job.turn.chat.clone();
+    let chat = job.chat.clone();
     let base = job.reply_base.clone();
     let Some(worker) = shared.workers.worker(&job.turn.agent) else {
         deliver_text(
@@ -450,41 +488,74 @@ async fn execute_job(shared: &Arc<RouterShared>, job: Job, shutdown: &Cancellati
             shutdown,
         )
         .await;
-        return;
+        return "unavailable";
     };
 
     match job.kind {
-        JobKind::Prompt(text) => {
+        JobKind::Prompt(ref text) => {
+            // Start typing first, but a slow IM endpoint must not delay
+            // registering the prompt for /stop.
+            let turn = async {
+                tokio::join!(biased; typing(&job,true), async {
+                    worker.prompt(job.turn.chat.clone(), text.clone()).await
+                })
+                .1
+            };
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => None,
-                result = worker.prompt(chat.clone(), text) => Some(result),
+                result = turn => Some(result),
             };
+            typing(&job, false).await;
             let Some(result) = result else {
-                return;
+                return "cancelled";
             };
             match result {
                 Ok(TurnResult::Completed(text)) => {
-                    deliver_text(&channel, &chat, &base, &text, shutdown).await;
+                    if !deliver_text(&channel, &chat, &base, &text, shutdown).await {
+                        return "delivery failed";
+                    }
                 }
                 Ok(TurnResult::Cancelled) => {
                     // The `/stop` acknowledgement is the response for a
                     // cancelled turn; queued jobs proceed normally.
+                    return "cancelled";
                 }
                 Err(error) => {
-                    let text = format!("error: {error}");
-                    deliver_text(&channel, &chat, &base, &text, shutdown).await;
+                    if job.schedule.is_none() {
+                        deliver_text(&channel, &chat, &base, &format!("error: {error}"), shutdown)
+                            .await;
+                    } else {
+                        tracing::warn!(%error, "scheduled prompt failed");
+                    }
+                    return "failed";
                 }
             }
+        }
+        JobKind::Model(id) => {
+            let result = tokio::select! {
+                _ = shutdown.cancelled() => return "cancelled",
+                result = worker.model(job.turn.chat, id.clone()) => result,
+            };
+            let text = match result {
+                Ok(info) if id.is_some() => format!("model set to {}", info.current),
+                Ok(info) => format!(
+                    "current model: {}\navailable: {}",
+                    info.current,
+                    info.choices.join(", ")
+                ),
+                Err(error) => format!("error: {error:#}"),
+            };
+            deliver_text(&channel, &chat, &base, &text, shutdown).await;
         }
         JobKind::NewSession => {
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => None,
-                result = worker.new_session(chat.clone()) => Some(result),
+                result = worker.new_session(job.turn.chat) => Some(result),
             };
             let Some(result) = result else {
-                return;
+                return "cancelled";
             };
             let text = match result {
                 Ok(session_id) => format!("new session started: {session_id}"),
@@ -493,6 +564,7 @@ async fn execute_job(shared: &Arc<RouterShared>, job: Job, shutdown: &Cancellati
             deliver_text(&channel, &chat, &base, &text, shutdown).await;
         }
     }
+    "ok"
 }
 
 async fn queue_loop(
@@ -506,7 +578,11 @@ async fn queue_loop(
             break;
         };
         shared.mark_pickup(&key);
-        execute_job(&shared, job, &shutdown).await;
+        let status = job.schedule.clone();
+        let outcome = execute_job(&shared, job, &shutdown).await;
+        if let Some(status) = status {
+            status.finish(outcome);
+        }
         shared.mark_finished(&key);
         if shutdown.is_cancelled() {
             break;
@@ -578,6 +654,7 @@ async fn handle_stop(
     shared: &Arc<RouterShared>,
     channel: &Arc<dyn Channel>,
     turn: &TurnKey,
+    chat: &ChatKey,
     base: &ReplyContext,
     shutdown: &CancellationToken,
 ) {
@@ -597,34 +674,35 @@ async fn handle_stop(
         }
     };
     if let Some(text) = text {
-        deliver_text(channel, &turn.chat, base, &text, shutdown).await;
+        deliver_text(channel, chat, base, &text, shutdown).await;
     }
 }
 
-async fn enqueue_or_busy(
+fn enqueue_schedule(
     shared: &Arc<RouterShared>,
     joinset: &mut JoinSet<()>,
     shutdown: &CancellationToken,
-    channel: Arc<dyn Channel>,
-    turn: TurnKey,
-    kind: JobKind,
-    base: ReplyContext,
+    index: usize,
 ) {
+    let schedule = &shared.config.schedules[index];
+    let status = &shared.statuses[index];
+    let Some(channel) = shared.channels.get(&schedule.deliver.channel) else {
+        status.finish("channel disabled");
+        return;
+    };
     let job = Job {
-        turn: turn.clone(),
-        kind,
-        reply_base: base.clone(),
+        turn: turn_key(&shared.config, &schedule.agent, &schedule.deliver),
+        chat: schedule.deliver.clone(),
+        schedule: Some(status.clone()),
+        kind: JobKind::Prompt(schedule.prompt.clone()),
+        reply_base: ReplyContext::Proactive,
         channel: Arc::clone(&channel),
     };
     if matches!(
         enqueue(shared, joinset, job, shutdown),
         EnqueueOutcome::Busy
     ) {
-        let text = format!(
-            "busy: queue full for agent `{}`; message dropped, please retry later",
-            turn.agent
-        );
-        deliver_text(&channel, &turn.chat, &base, &text, shutdown).await;
+        status.finish("busy");
     }
 }
 
@@ -679,43 +757,56 @@ async fn handle_message(
     };
 
     let base = reply_base_for(&message);
-    match parse_command(&message.text) {
+    let kind = match parse_command(&message.text) {
         // `/stop` and `/status` bypass the FIFO so they stay responsive
         // while a turn for this chat is in flight.
         Some(SlashCommand::Stop) => {
-            handle_stop(shared, &channel, &turn, &base, shutdown).await;
+            handle_stop(shared, &channel, &turn, &message.chat, &base, shutdown).await;
+            return;
         }
         Some(SlashCommand::Status) => {
             let text = status_text(shared, &turn);
-            deliver_text(&channel, &turn.chat, &base, &text, shutdown).await;
+            deliver_text(&channel, &message.chat, &base, &text, shutdown).await;
+            return;
         }
-        // `/new` is a FIFO barrier: it waits behind earlier jobs, and the
-        // new session is created (and persisted by the worker) before the
-        // acknowledgement is delivered by the queue task.
-        Some(SlashCommand::New) => {
-            enqueue_or_busy(
-                shared,
-                joinset,
-                shutdown,
-                channel,
-                turn,
-                JobKind::NewSession,
-                base,
-            )
-            .await;
+        Some(SlashCommand::Jobs) => {
+            let lines: Vec<_> = shared
+                .config
+                .schedules
+                .iter()
+                .zip(&shared.statuses)
+                .map(|(job, status)| format!("{} ({}): {}", job.name, job.agent, status.describe()))
+                .collect();
+            let text = if lines.is_empty() {
+                "no scheduled jobs".into()
+            } else {
+                lines.join("\n")
+            };
+            deliver_text(&channel, &message.chat, &base, &text, shutdown).await;
+            return;
         }
-        None => {
-            enqueue_or_busy(
-                shared,
-                joinset,
-                shutdown,
-                channel,
-                turn,
-                JobKind::Prompt(message.text.clone()),
-                base,
-            )
-            .await;
-        }
+        // Model changes and /new are FIFO barriers.
+        Some(SlashCommand::New) => JobKind::NewSession,
+        Some(SlashCommand::Model(id)) => JobKind::Model(id),
+        None => JobKind::Prompt(message.text),
+    };
+    let job = Job {
+        turn: turn.clone(),
+        chat: message.chat.clone(),
+        schedule: None,
+        kind,
+        reply_base: base.clone(),
+        channel: channel.clone(),
+    };
+    if matches!(
+        enqueue(shared, joinset, job, shutdown),
+        EnqueueOutcome::Busy
+    ) {
+        let text = format!(
+            "busy: queue full for agent `{}`; message dropped, please retry later",
+            turn.agent
+        );
+        deliver_text(&channel, &message.chat, &base, &text, shutdown).await;
     }
 }
 
@@ -738,6 +829,12 @@ impl Router for RouterImpl {
             // closes, so joining queue tasks below cannot hang on a prompt
             // that is still blocked.
             let internal_shutdown = shutdown.child_token();
+            let mut due = scheduler::start(
+                &shared.config,
+                &shared.statuses,
+                &mut joinset,
+                &internal_shutdown,
+            )?;
             loop {
                 tokio::select! {
                     biased;
@@ -747,6 +844,7 @@ impl Router for RouterImpl {
                             tracing::warn!(%error, "router queue task failed");
                         }
                     }
+                    Some(index) = due.recv() => enqueue_schedule(&shared, &mut joinset, &internal_shutdown, index),
                     maybe = inbound.recv() => {
                         let Some(message) = maybe else {
                             break;
@@ -798,6 +896,7 @@ pub fn build(
     }
     Ok(Box::new(RouterImpl {
         shared: Arc::new(RouterShared {
+            statuses: config.schedules.iter().map(|_| Arc::default()).collect(),
             config,
             workers,
             channels: channel_map,
@@ -847,6 +946,7 @@ mod tests {
 
     fn agent(name: &str, routes: Vec<crate::config::Route>) -> AgentConfig {
         AgentConfig {
+            session_scope: Default::default(),
             name: name.to_string(),
             home_dir: PathBuf::from("/tmp"),
             command: vec!["true".to_string()],
@@ -867,6 +967,7 @@ mod tests {
 
     fn precedence_config() -> Config {
         let mut config = Config {
+            schedules: vec![],
             log_level: "info".into(),
             state_dir: PathBuf::from("state"),
             default_agent: Some("global".into()),
@@ -974,6 +1075,13 @@ mod tests {
         assert_eq!(parse_command("  /new  "), Some(SlashCommand::New));
         assert_eq!(parse_command("\n/stop\t"), Some(SlashCommand::Stop));
         assert_eq!(parse_command("/status"), Some(SlashCommand::Status));
+        assert_eq!(parse_command("/jobs"), Some(SlashCommand::Jobs));
+        assert_eq!(parse_command("/model "), Some(SlashCommand::Model(None)));
+        assert_eq!(
+            parse_command("/model\tprovider/model "),
+            Some(SlashCommand::Model(Some("provider/model".into())))
+        );
+        assert_eq!(parse_command("/models"), None);
         assert_eq!(parse_command("/NEW"), None);
         assert_eq!(parse_command("/new please"), None);
         assert_eq!(parse_command("/status quo"), None);
@@ -1224,6 +1332,7 @@ mod tests {
     }
 
     struct FakeChannel {
+        typing: Mutex<Vec<bool>>,
         kind: ChannelKind,
         max: NonZeroUsize,
         sent: Mutex<Vec<OutboundMessage>>,
@@ -1234,6 +1343,7 @@ mod tests {
     impl FakeChannel {
         fn new(kind: ChannelKind, max: usize) -> Arc<Self> {
             Arc::new(Self {
+                typing: Default::default(),
                 kind,
                 max: NonZeroUsize::new(max).unwrap(),
                 sent: Mutex::new(Vec::new()),
@@ -1271,6 +1381,17 @@ mod tests {
     }
 
     impl Channel for FakeChannel {
+        fn send_typing<'a>(
+            &'a self,
+            _chat: &'a ChatKey,
+            _base: Option<&'a ReplyContext>,
+            active: bool,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.typing.lock().unwrap().push(active);
+            })
+        }
+
         fn kind(&self) -> ChannelKind {
             self.kind
         }
@@ -1305,6 +1426,7 @@ mod tests {
 
     fn router_config() -> Config {
         Config {
+            schedules: vec![],
             log_level: "info".into(),
             state_dir: PathBuf::from("state"),
             default_agent: Some("a1".into()),
@@ -1690,6 +1812,7 @@ mod tests {
         // The queued job behind the cancelled prompt still runs.
         wait_until(|| channel.any_text_containing("echo:after-stop")).await;
         assert!(!channel.any_text_containing("echo:block first"));
+        assert_eq!(*channel.typing.lock().unwrap(), [true, false, true, false]);
         finish_router(token, handle).await;
     }
 
@@ -1817,6 +1940,7 @@ mod tests {
         assert!(texts[0].starts_with("error:"), "{texts:?}");
         assert!(texts[0].contains("worker exploded"), "{texts:?}");
         assert_eq!(texts[1], "echo:ok-after");
+        assert_eq!(*channel.typing.lock().unwrap(), [true, false, true, false]);
         finish_router(token, handle).await;
     }
 

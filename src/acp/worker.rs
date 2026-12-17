@@ -27,7 +27,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::transport::StdioTransport;
-use super::{ResidentWorker, TurnResult, WorkerPhase, WorkerPool, WorkerStatus};
+use super::{ModelInfo, ResidentWorker, TurnResult, WorkerPhase, WorkerPool, WorkerStatus};
 use crate::config::{AgentConfig, PermissionMode};
 use crate::state::{SessionRecord, StateStore};
 use crate::types::{ChatKey, TurnKey};
@@ -98,17 +98,7 @@ fn permission_response(
     }
 }
 
-/// Find the advertised model config option containing `model` in
-/// `options`.
-///
-/// Returns the config option id and whether it is already the current
-/// value. An option counts as the model selector when its category is
-/// `Model` (preferred) or when its id or name mentions "model"; it must be
-/// a select whose choices include the requested model.
-fn find_model_option(
-    options: &[SessionConfigOption],
-    model: &str,
-) -> Result<(agent_client_protocol::schema::v1::SessionConfigId, bool)> {
+fn model_info(options: &[SessionConfigOption]) -> Option<ModelInfo> {
     use agent_client_protocol::schema::v1::SessionConfigOptionCategory;
 
     let is_model_option = |option: &SessionConfigOption, prefer_category: bool| {
@@ -146,20 +136,29 @@ fn find_model_option(
             let Some((current, values)) = select_values(option) else {
                 continue;
             };
-            if values.iter().any(|value| value == model) {
-                return Ok((option.id.clone(), current == model));
-            }
-            bail!(
-                "model `{model}` is not among the advertised model options ({})",
-                values.join(", ")
-            );
+            return Some(ModelInfo {
+                current,
+                choices: values,
+                config_id: option.id.clone(),
+            });
         }
     }
-    bail!("agent does not advertise a model config option for model `{model}`")
+    None
+}
+
+fn model_is_current(info: &ModelInfo, model: &str) -> Result<bool> {
+    if !info.choices.iter().any(|value| value == model) {
+        bail!(
+            "model `{model}` is not among the advertised model options ({})",
+            info.choices.join(", ")
+        );
+    }
+    Ok(info.current == model)
 }
 
 #[derive(Clone)]
 struct SessionSlot {
+    model: Option<ModelInfo>,
     session_id: Option<SessionId>,
     prompting: bool,
     cancelled: bool,
@@ -169,6 +168,7 @@ struct SessionSlot {
 impl SessionSlot {
     fn new() -> Self {
         Self {
+            model: None,
             session_id: None,
             prompting: false,
             cancelled: false,
@@ -275,6 +275,7 @@ impl Shared {
         inner.collectors.clear();
         for slot in inner.sessions.values_mut() {
             slot.session_id = None;
+            slot.model = None;
             slot.prompting = false;
             slot.cancelled = false;
         }
@@ -336,36 +337,33 @@ impl Supervisor {
     }
 
     async fn apply_model(
-        &self,
         connection: &ConnectionTo<Agent>,
         session_id: &SessionId,
-        config_options: Option<&[SessionConfigOption]>,
-    ) -> Result<()> {
-        let Some(model) = self.shared.config.model.clone() else {
-            return Ok(());
-        };
-        let options = config_options.unwrap_or(&[]);
-        let (config_id, already_current) =
-            find_model_option(options, &model).with_context(|| {
-                format!(
-                    "agent `{}` cannot apply configured model `{model}`",
-                    self.shared.config.name
-                )
-            })?;
-        if already_current {
-            return Ok(());
+        info: ModelInfo,
+        model: &str,
+    ) -> Result<ModelInfo> {
+        if model_is_current(&info, model)? {
+            return Ok(info);
         }
         let request = SetSessionConfigOptionRequest::new(
             session_id.clone(),
-            config_id,
-            SessionConfigOptionValue::value_id(model.clone()),
+            info.config_id,
+            SessionConfigOptionValue::value_id(model.to_owned()),
         );
-        connection
+        let response = connection
             .send_request(request)
             .block_task()
             .await
             .map_err(|e| anyhow::anyhow!("setting model `{model}` failed: {e}"))?;
-        Ok(())
+        let updated =
+            model_info(&response.config_options).context("agent omitted model after switch")?;
+        if updated.current != model {
+            bail!(
+                "agent kept model `{}` instead of `{model}`",
+                updated.current
+            );
+        }
+        Ok(updated)
     }
 
     /// Establish (or reuse) the ACP session for `chat` in the current
@@ -392,11 +390,12 @@ impl Supervisor {
         }
 
         let cwd = self.shared.cwd.clone();
-        let persisted = if force_new {
-            None
-        } else {
-            self.shared.state.session(&self.shared.turn_key(&chat))?
-        };
+        let record = self
+            .shared
+            .state
+            .session_record(&self.shared.turn_key(&chat))?;
+        let override_id = record.as_ref().and_then(|r| r.model.clone());
+        let persisted = record.filter(|_| !force_new).map(|r| r.session_id);
 
         let (session_id, config_options, is_new) = match (persisted, load_supported) {
             (Some(persisted_id), true) => {
@@ -430,12 +429,18 @@ impl Supervisor {
 
         // Apply the configured model before the session is usable, and
         // persist a fresh id before publishing it as live.
-        self.apply_model(&connection, &session_id, config_options.as_deref())
-            .await?;
+        let mut info = model_info(config_options.as_deref().unwrap_or_default());
+        if let Some(model) = override_id.as_ref().or(self.shared.config.model.as_ref()) {
+            let selector = info.with_context(|| {
+                format!("agent does not advertise a model config option for `{model}`")
+            })?;
+            info = Some(Self::apply_model(&connection, &session_id, selector, model).await?);
+        }
         if is_new {
             self.shared
                 .state
                 .save_session(SessionRecord {
+                    model: override_id,
                     key: self.shared.turn_key(&chat),
                     session_id: session_id.clone(),
                 })
@@ -456,7 +461,9 @@ impl Supervisor {
                     self.shared.config.name
                 );
             }
-            inner.slot(&chat).session_id = Some(session_id.clone());
+            let slot = inner.slot(&chat);
+            slot.session_id = Some(session_id.clone());
+            slot.model = info;
         }
         Ok((connection, session_id, generation))
     }
@@ -580,19 +587,52 @@ impl Supervisor {
 }
 
 impl ResidentWorker for Supervisor {
+    fn model(&self, chat: ChatKey, id: Option<String>) -> BoxFuture<'_, Result<ModelInfo>> {
+        Box::pin(async move {
+            let chat = self.shared.config.session_scope.key(chat);
+            let lock = self.shared.chat_lock(&chat);
+            let _guard = lock.lock().await;
+            let (connection, session_id, generation) =
+                self.ensure_session(chat.clone(), false).await?;
+            let info = self.shared.lock_inner().slot(&chat).model.clone().context(
+                "model selection unsupported: agent does not advertise a model config option",
+            )?;
+            let Some(id) = id else { return Ok(info) };
+            let updated = Self::apply_model(&connection, &session_id, info, &id).await?;
+            {
+                let mut inner = self.shared.lock_inner();
+                if inner.generation != generation || inner.connection.is_none() {
+                    bail!("worker restarted during model switch");
+                }
+                inner.slot(&chat).model = Some(updated.clone());
+            }
+            self.shared
+                .state
+                .save_session(SessionRecord {
+                    key: self.shared.turn_key(&chat),
+                    session_id,
+                    model: Some(id),
+                })
+                .await
+                .context("model changed but could not be saved")?;
+            Ok(updated)
+        })
+    }
+
     fn prompt(&self, chat: ChatKey, text: String) -> BoxFuture<'_, Result<TurnResult>> {
-        Box::pin(self.prompt_inner(chat, text))
+        Box::pin(self.prompt_inner(self.shared.config.session_scope.key(chat), text))
     }
 
     fn new_session(&self, chat: ChatKey) -> BoxFuture<'_, Result<SessionId>> {
-        Box::pin(self.new_session_inner(chat))
+        Box::pin(self.new_session_inner(self.shared.config.session_scope.key(chat)))
     }
 
     fn cancel(&self, chat: ChatKey) -> BoxFuture<'_, Result<bool>> {
-        Box::pin(self.cancel_inner(chat))
+        Box::pin(self.cancel_inner(self.shared.config.session_scope.key(chat)))
     }
 
     fn status(&self, chat: &ChatKey) -> WorkerStatus {
+        let chat = &self.shared.config.session_scope.key(chat.clone());
         let inner = self.shared.lock_inner();
         let slot = inner.sessions.get(chat);
         let phase = inner.phase;
@@ -625,6 +665,15 @@ impl ResidentWorker for Supervisor {
 }
 
 fn record_session_notification(shared: &Shared, notification: SessionNotification) {
+    if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update
+        && let Some(slot) = shared
+            .lock_inner()
+            .sessions
+            .values_mut()
+            .find(|s| s.session_id.as_ref() == Some(&notification.session_id))
+    {
+        slot.model = model_info(&update.config_options);
+    }
     if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
         && let ContentBlock::Text(text) = chunk.content
     {
@@ -1093,12 +1142,13 @@ mod tests {
     #[test]
     fn find_model_option_matches_advertised_value() {
         let options = vec![model_option("default-model")];
-        let (id, current) = find_model_option(&options, "mock-model-1").unwrap();
-        assert_eq!(id.0.as_ref(), "model");
+        let info = model_info(&options).unwrap();
+        let current = model_is_current(&info, "mock-model-1").unwrap();
+        assert_eq!(info.config_id.0.as_ref(), "model");
         assert!(!current);
 
         let options = vec![model_option("mock-model-1")];
-        let (_, current) = find_model_option(&options, "mock-model-1").unwrap();
+        let current = model_is_current(&model_info(&options).unwrap(), "mock-model-1").unwrap();
         assert!(current);
     }
 
@@ -1106,7 +1156,7 @@ mod tests {
     fn find_model_option_rejects_unadvertised_models() {
         // Wanted model is not among the advertised choices.
         let options = vec![model_option("default-model")];
-        let err = find_model_option(&options, "nope").unwrap_err();
+        let err = model_is_current(&model_info(&options).unwrap(), "nope").unwrap_err();
         assert!(format!("{err:#}").contains("model"), "{err:#}");
         assert!(format!("{err:#}").contains("nope"), "{err:#}");
 
@@ -1117,7 +1167,6 @@ mod tests {
             SessionConfigValueId::new("x"),
             vec![SessionConfigSelectOption::new("x", "X")],
         );
-        let err = find_model_option(&[other], "mock-model-1").unwrap_err();
-        assert!(format!("{err:#}").contains("model"), "{err:#}");
+        assert!(model_info(&[other]).is_none());
     }
 }

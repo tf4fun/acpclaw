@@ -36,8 +36,18 @@ pub enum TurnResult {
     Cancelled,
 }
 
-/// Stable handle across child restarts. The router owns per-chat ordering.
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    pub current: String,
+    pub choices: Vec<String>,
+    pub config_id: agent_client_protocol::schema::v1::SessionConfigId,
+}
+
+/// Stable handle across child restarts. The router owns per-session ordering.
 pub trait ResidentWorker: Send + Sync {
+    fn model(&self, _chat: ChatKey, _id: Option<String>) -> BoxFuture<'_, Result<ModelInfo>> {
+        Box::pin(async { anyhow::bail!("model selection unsupported by this worker") })
+    }
     /// Aggregate live agent text updates until the prompt response arrives.
     fn prompt(&self, chat: ChatKey, text: String) -> BoxFuture<'_, Result<TurnResult>>;
     fn new_session(&self, chat: ChatKey) -> BoxFuture<'_, Result<SessionId>>;

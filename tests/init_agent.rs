@@ -1,0 +1,34 @@
+use std::{fs, process::Command};
+
+#[test]
+fn bootstrap_without_config_preserves_notes_and_prints_valid_toml() {
+    let temp = tempfile::tempdir().unwrap();
+    for (dir, args) in [
+        ("agents/personal", vec!["personal"]),
+        ("custom \"home\"", vec!["other", "--dir", "custom \"home\""]),
+    ] {
+        let path = temp.path().join(dir);
+        for first in [true, false] {
+            let result = Command::new(env!("CARGO_BIN_EXE_acpclaw"))
+                .current_dir(temp.path())
+                .arg("init-agent")
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result.stderr);
+            let config: acpclaw::config::Config =
+                toml::from_str(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+            assert_eq!(config.agents[0].name, args[0]);
+            assert_eq!(config.agents[0].home_dir, path.canonicalize().unwrap());
+            for file in ["AGENTS.md", "MEMORY.md"] {
+                let text = fs::read_to_string(path.join(file)).unwrap();
+                if first {
+                    assert!(!text.is_empty());
+                    fs::write(path.join(file), "personal notes").unwrap();
+                } else {
+                    assert_eq!(text, "personal notes");
+                }
+            }
+        }
+    }
+}

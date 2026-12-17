@@ -14,6 +14,8 @@ use crate::types::TurnKey;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SessionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub key: TurnKey,
     pub session_id: SessionId,
 }
@@ -34,7 +36,10 @@ pub struct WeixinSync {
 
 /// One shared writer per state directory. Successful writes are durable.
 pub trait StateStore: Send + Sync {
-    fn session(&self, key: &TurnKey) -> Result<Option<SessionId>>;
+    fn session_record(&self, key: &TurnKey) -> Result<Option<SessionRecord>>;
+    fn session(&self, key: &TurnKey) -> Result<Option<SessionId>> {
+        Ok(self.session_record(key)?.map(|record| record.session_id))
+    }
     fn save_session(&self, record: SessionRecord) -> BoxFuture<'_, Result<()>>;
     fn credentials(&self) -> Result<Option<WeixinCredentials>>;
     fn save_credentials(&self, value: WeixinCredentials) -> BoxFuture<'_, Result<()>>;
@@ -136,7 +141,7 @@ fn load_sessions(path: &Path) -> Result<Vec<SessionRecord>> {
     let mut deduped: Vec<SessionRecord> = Vec::new();
     for record in records {
         match deduped.iter_mut().find(|r| r.key == record.key) {
-            Some(slot) => slot.session_id = record.session_id,
+            Some(slot) => *slot = record,
             None => deduped.push(record),
         }
     }
@@ -258,13 +263,13 @@ fn write_atomic_blocking(dir: &Path, path: &Path, content: &str) -> Result<()> {
 }
 
 impl StateStore for JsonStore {
-    fn session(&self, key: &TurnKey) -> Result<Option<SessionId>> {
+    fn session_record(&self, key: &TurnKey) -> Result<Option<SessionRecord>> {
         let inner = self.lock_inner();
         Ok(inner
             .sessions
             .iter()
             .find(|record| &record.key == key)
-            .map(|record| record.session_id.clone()))
+            .cloned())
     }
 
     fn save_session(&self, record: SessionRecord) -> BoxFuture<'_, Result<()>> {
@@ -272,7 +277,7 @@ impl StateStore for JsonStore {
             let guard = self.sessions_write.clone().lock_owned().await;
             let mut next = self.lock_inner().sessions.clone();
             match next.iter_mut().find(|r| r.key == record.key) {
-                Some(slot) => slot.session_id = record.session_id.clone(),
+                Some(slot) => *slot = record,
                 None => next.push(record),
             }
             let mut content =
@@ -356,6 +361,7 @@ mod tests {
 
     fn record(agent: &str, chat_id: &str, session: &str) -> SessionRecord {
         SessionRecord {
+            model: None,
             key: turn_key(agent, chat_id),
             session_id: SessionId::new(session),
         }
@@ -412,6 +418,7 @@ mod tests {
             let store = open(&state_dir).await.unwrap();
             store
                 .save_session(SessionRecord {
+                    model: None,
                     key: key.clone(),
                     session_id: SessionId::new("sess-1"),
                 })

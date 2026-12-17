@@ -82,6 +82,25 @@ This document captures the exact, verified wire formats for the two supported IM
   - Stale session: `ret` or `errcode` is `-14`, OR (`-2` with `errmsg`/`msg` matching `"prepare failed"` or `"unknown error"`). Retry **once** without `context_token`. If still failing, log error and do not infinite-retry.
   - Real rate limit (`-2` with other message): backoff and retry bounded times.
 
+### 1.4 Typing and proactive messages (v0.2)
+
+Use the same authenticated POST headers as `sendmessage`. On a cache miss,
+`POST /ilink/bot/getconfig` with:
+
+```json
+{"ilink_user_id":"<peer_id>","context_token":"<context_token>","base_info":{"channel_version":"2.2.0"}}
+```
+
+Cache the returned `typing_ticket` in memory per peer. `POST /ilink/bot/sendtyping`:
+
+```json
+{"ilink_user_id":"<peer_id>","typing_ticket":"<ticket>","status":1,"base_info":{"channel_version":"2.2.0"}}
+```
+
+Status `1` starts typing, `2` stops it (including cancellation and errors).
+Failures are debug-only; rejected tickets are discarded. Scheduled sends
+use `sendmessage` with the saved peer context token when available.
+
 ---
 
 ## 2. QQ Bot (Tencent Official QQ Bot API v2)
@@ -131,3 +150,15 @@ This document captures the exact, verified wire formats for the two supported IM
   }
   ```
 - Increment `msg_seq` (`1, 2, 3...`) for each chunk replying to the same `msg_id`. Max chunk length ~4000 chars.
+- Scheduled sends use the same endpoint and type `0`, omitting `msg_id` and `msg_seq`.
+
+### 2.3 DM typing (v0.2)
+
+For a DM with an inbound message ID, send a best-effort
+`POST /v2/users/{user_openid}/messages` with normal QQ Bot authorization:
+
+```json
+{"msg_type":6,"msg_id":"<inbound msg_id>","input_notify":{"input_type":1,"input_second":60}}
+```
+
+Send only at prompt start. There is no group, proactive or stop notification.

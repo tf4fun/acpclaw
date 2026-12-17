@@ -16,9 +16,12 @@ use std::time::{Duration, Instant};
 
 use acpclaw::acp::{ResidentWorker, TurnResult, WorkerPhase, WorkerPool};
 use acpclaw::channels::Channel;
-use acpclaw::config::{AgentConfig, Channels, Config, PermissionMode};
+use acpclaw::config::{
+    AgentConfig, Channels, Config, PermissionMode, ScheduleConfig, SessionScope,
+};
 use acpclaw::router;
 use acpclaw::state::{self, SessionRecord, StateStore};
+use acpclaw::types::ReplyContext;
 use acpclaw::types::{ChannelKind, ChatKey, ChatType, InboundMessage, OutboundMessage, TurnKey};
 use agent_client_protocol::schema::v1::SessionId;
 use anyhow::Result;
@@ -72,6 +75,7 @@ fn scenario_with(
         env.insert(key.to_string(), value.to_string());
     }
     let agent = AgentConfig {
+        session_scope: Default::default(),
         name: AGENT.to_string(),
         home_dir: home.clone(),
         command: vec![mock_binary().display().to_string()],
@@ -120,6 +124,7 @@ async fn start_pool_preseeded(
     if let Some((chat_id, session_id)) = preseed {
         store
             .save_session(SessionRecord {
+                model: None,
                 key: turn_key(chat_id),
                 session_id: SessionId::new(session_id),
             })
@@ -270,12 +275,18 @@ fn session_of(worker: &Arc<dyn ResidentWorker>, chat: &ChatKey) -> String {
 // ---------- capturing channel + router harness ----------
 
 struct CapturingChannel {
+    kind: ChannelKind,
     sent: Mutex<Vec<OutboundMessage>>,
 }
 
 impl CapturingChannel {
     fn new() -> Arc<Self> {
+        Self::with_kind(ChannelKind::Qqbot)
+    }
+
+    fn with_kind(kind: ChannelKind) -> Arc<Self> {
         Arc::new(Self {
+            kind,
             sent: Mutex::new(Vec::new()),
         })
     }
@@ -296,7 +307,7 @@ impl CapturingChannel {
 
 impl Channel for CapturingChannel {
     fn kind(&self) -> ChannelKind {
-        ChannelKind::Qqbot
+        self.kind
     }
 
     fn max_chars(&self) -> NonZeroUsize {
@@ -344,23 +355,34 @@ async fn wait_captured(channel: &CapturingChannel, needle: &str) {
     }
 }
 
+type RouterHandle = (
+    mpsc::Sender<InboundMessage>,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<()>>,
+);
+
 fn spawn_router(
     scenario: &Scenario,
     pool: Arc<dyn WorkerPool>,
     channel: Arc<CapturingChannel>,
-) -> (
-    mpsc::Sender<InboundMessage>,
-    CancellationToken,
-    tokio::task::JoinHandle<Result<()>>,
-) {
+) -> RouterHandle {
+    router_with(scenario, pool, vec![channel], vec![])
+}
+
+fn router_with(
+    scenario: &Scenario,
+    pool: Arc<dyn WorkerPool>,
+    channels: Vec<Arc<dyn Channel>>,
+    schedules: Vec<ScheduleConfig>,
+) -> RouterHandle {
     let config = Config {
+        schedules,
         log_level: "info".to_string(),
         state_dir: scenario.state_dir.clone(),
         default_agent: Some(AGENT.to_string()),
         agents: vec![scenario.agent.clone()],
         channels: Channels::default(),
     };
-    let channels: Vec<Arc<dyn Channel>> = vec![channel];
     let router = router::build(Arc::new(config), pool, channels).unwrap();
     let (tx, rx) = mpsc::channel(128);
     let token = CancellationToken::new();
@@ -378,6 +400,202 @@ async fn finish_router(token: CancellationToken, handle: tokio::task::JoinHandle
 }
 
 // ---------- tests ----------
+
+#[tokio::test]
+async fn shared_fifo_keeps_origins_and_controls_one_session() {
+    let mut scenario = scenario_with(
+        &[("MOCK_ACP_ADVERTISE_MODEL", "1")],
+        None,
+        PermissionMode::DenyAll,
+    );
+    scenario.agent.session_scope = SessionScope::Shared;
+    let (pool, _) = start_pool(&scenario).await;
+    let qq = CapturingChannel::new();
+    let wx = CapturingChannel::with_kind(ChannelKind::Weixin);
+    let (tx, token, handle) = router_with(
+        &scenario,
+        pool.clone(),
+        vec![wx.clone(), qq.clone()],
+        vec![],
+    );
+    let weixin = |id, text| {
+        let mut msg = inbound(id, text);
+        msg.chat.channel = ChannelKind::Weixin;
+        msg.chat.chat_id = "wx-user".into();
+        msg.peer_id = "wx-user".into();
+        msg.reply_context = Some(ReplyContext::Weixin {
+            context_token: Some("wx-token".into()),
+        });
+        msg
+    };
+    tx.send(weixin("1", "hello")).await.unwrap();
+    wait_captured(&wx, "echo:hello").await;
+    tx.send(weixin("2", "block")).await.unwrap();
+    wait_log_contains(&scenario.log, "\"block\"").await;
+    let old = session_of(&worker_of(&pool), &chat_key("peer-1"));
+    tx.send(inbound("1", "queued")).await.unwrap();
+    tx.send(inbound("2", "/status")).await.unwrap();
+    wait_captured(&qq, "waiting: 1").await;
+    assert!(qq.joined().contains(&old));
+    assert!(!qq.joined().contains("echo:queued"));
+    tx.send(inbound("3", "/stop")).await.unwrap();
+    wait_captured(&qq, "cancelled current turn").await;
+    wait_captured(&qq, "echo:queued").await;
+    assert_eq!(
+        read_log(&scenario.log).matches("\"session/new\"").count(),
+        1
+    );
+    tx.send(weixin("4", "/model mock-model-1")).await.unwrap();
+    tx.send(inbound("5", "/model")).await.unwrap();
+    wait_captured(&qq, "current model: mock-model-1").await;
+    tx.send(weixin("6", "/new")).await.unwrap();
+    wait_captured(&wx, "new session started").await;
+    assert_ne!(session_of(&worker_of(&pool), &chat_key("peer-1")), old);
+    assert!(wx.sent.lock().unwrap().iter().all(|msg| msg.chat.chat_id=="wx-user" && matches!(&msg.reply_context,ReplyContext::Weixin{context_token:Some(t)} if t=="wx-token")));
+    assert!(qq.sent.lock().unwrap().iter().any(|msg| msg.chat.chat_id=="peer-1" && msg.text=="echo:queued" && matches!(&msg.reply_context,ReplyContext::Qqbot{msg_id,msg_seq:1} if msg_id=="1")));
+    finish_router(token, handle).await;
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_query_switch_rejection_and_durable_per_chat_override() {
+    let scenario = scenario_with(
+        &[("MOCK_ACP_ADVERTISE_MODEL", "1")],
+        Some("default-model"),
+        PermissionMode::DenyAll,
+    );
+    let (pool, _) = start_pool(&scenario).await;
+    let qq = CapturingChannel::new();
+    let (tx, token, handle) = spawn_router(&scenario, pool.clone(), qq.clone());
+    for (id, text) in [
+        ("1", "/model"),
+        ("2", "/model mock-model-1"),
+        ("3", "/model unknown"),
+        ("4", "/model"),
+    ] {
+        tx.send(inbound(id, text)).await.unwrap();
+    }
+    wait_captured(&qq, "current model: mock-model-1").await;
+    let replies = qq.texts();
+    assert!(replies[0].contains("current model: default-model"));
+    assert!(replies[0].contains("available: default-model, mock-model-1"));
+    assert!(replies[1].contains("model set to mock-model-1"));
+    assert!(replies[2].contains("unknown") && replies[2].starts_with("error:"));
+    finish_router(token, handle).await;
+    pool.shutdown().await.unwrap();
+    let (pool, _) = start_pool(&scenario).await;
+    let worker = worker_of(&pool);
+    assert_eq!(
+        worker
+            .model(chat_key("peer-1"), None)
+            .await
+            .unwrap()
+            .current,
+        "mock-model-1"
+    );
+    assert_eq!(
+        worker.model(chat_key("other"), None).await.unwrap().current,
+        "default-model"
+    );
+    let log = read_log(&scenario.log);
+    assert!(log.contains("\"session/load\""));
+    assert_eq!(
+        log.matches("\"session/set_config_option\"").count(),
+        2,
+        "{log}"
+    );
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_model_is_a_chat_error_and_does_not_block_prompts() {
+    let scenario = scenario_with(&[], None, PermissionMode::DenyAll);
+    let (pool, _) = start_pool(&scenario).await;
+    let qq = CapturingChannel::new();
+    let (tx, token, handle) = spawn_router(&scenario, pool.clone(), qq.clone());
+    tx.send(inbound("1", "/model")).await.unwrap();
+    tx.send(inbound("2", "/model missing")).await.unwrap();
+    tx.send(inbound("3", "normal")).await.unwrap();
+    wait_captured(&qq, "echo:normal").await;
+    assert_eq!(
+        qq.joined().matches("model selection unsupported").count(),
+        2
+    );
+    assert!(!read_log(&scenario.log).contains("session/set_config_option"));
+    finish_router(token, handle).await;
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gated_schedules_share_interactive_fifo_and_report_delivery() {
+    let scenario = scenario_with(&[], None, PermissionMode::DenyAll);
+    fs::write(scenario.home.join("ready"), "").unwrap();
+    let (pool, _) = start_pool(&scenario).await;
+    let qq = CapturingChannel::new();
+    let job = |name: &str| ScheduleConfig {
+        name: name.into(),
+        agent: AGENT.into(),
+        every_secs: Some(1),
+        cron: None,
+        prompt: format!("job-{name}"),
+        deliver: chat_key("peer-1"),
+        gate_command: vec!["test".into(), "-f".into(), name.into()],
+    };
+    let pending = ScheduleConfig {
+        gate_command: vec![
+            "sh".into(),
+            "-c".into(),
+            "echo started > gate.log; exec sleep 60".into(),
+        ],
+        ..job("pending")
+    };
+    let (tx, token, handle) = router_with(
+        &scenario,
+        pool.clone(),
+        vec![qq.clone()],
+        vec![job("ready"), job("missing"), pending],
+    );
+    tx.send(inbound("1", "block")).await.unwrap();
+    wait_log_contains(&scenario.log, "\"block\"").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for i in 0.. {
+            tx.send(inbound(&format!("jobs-{i}"), "/jobs"))
+                .await
+                .unwrap();
+            tx.send(inbound(&format!("status-{i}"), "/status"))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if qq.joined().contains("waiting: 1")
+                && qq.joined().contains("missing (test-agent): gated")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!read_log(&scenario.log).contains("job-ready"));
+    tx.send(inbound("2", "/stop")).await.unwrap();
+    wait_captured(&qq, "echo:job-ready").await;
+    tx.send(inbound("3", "/jobs")).await.unwrap();
+    wait_captured(&qq, "ready (test-agent): ok (").await;
+    assert!(qq.joined().contains(" UTC)"));
+    assert!(!read_log(&scenario.log).contains("job-missing"));
+    wait_log_contains(&scenario.home.join("gate.log"), "started").await;
+    assert!(!read_log(&scenario.log).contains("job-pending"));
+    assert!(
+        qq.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|msg| msg.text == "echo:job-ready"
+                && msg.chat == chat_key("peer-1")
+                && matches!(msg.reply_context, ReplyContext::Proactive))
+    );
+    finish_router(token, handle).await;
+    pool.shutdown().await.unwrap();
+}
 
 #[tokio::test]
 async fn startup_before_first_message_with_cwd_env_and_initialize() {

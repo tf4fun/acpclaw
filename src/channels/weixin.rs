@@ -315,6 +315,7 @@ pub async fn login(config: &WeixinConfig, state: Arc<dyn StateStore>) -> Result<
 // ---------------------------------------------------------------------------
 
 struct WeixinChannel {
+    tickets: Mutex<std::collections::HashMap<String, String>>,
     client: reqwest::Client,
     base_url: String,
     token: String,
@@ -324,6 +325,66 @@ struct WeixinChannel {
 }
 
 impl WeixinChannel {
+    async fn typing_post(&self, endpoint: &str, body: Value) -> Result<Value> {
+        let result: Value = self
+            .client
+            .post(format!("{}/ilink/bot/{endpoint}", self.base_url))
+            .headers(build_headers(Some(&self.token), true))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(code) = code_and_message(&result).0.filter(|n| *n != 0) {
+            bail!("weixin {endpoint} failed with code {code}");
+        }
+        Ok(result)
+    }
+
+    async fn typing_inner(
+        &self,
+        peer: &str,
+        context: Option<&ReplyContext>,
+        active: bool,
+    ) -> Result<()> {
+        let cached = self.tickets.lock().await.get(peer).cloned();
+        let ticket = match cached {
+            Some(ticket) => ticket,
+            None if !active => return Ok(()),
+            None => {
+                let token = match context {
+                    Some(ReplyContext::Weixin {
+                        context_token: Some(token),
+                    }) => Some(token.clone()),
+                    _ => self.sync.lock().await.context_tokens.get(peer).cloned(),
+                };
+                let response = self
+                    .typing_post(
+                        "getconfig",
+                        json!({
+                            "ilink_user_id":peer, "context_token":token, "base_info":base_info()
+                        }),
+                    )
+                    .await?;
+                let ticket = response["typing_ticket"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .context("missing typing_ticket")?
+                    .to_owned();
+                self.tickets
+                    .lock()
+                    .await
+                    .insert(peer.into(), ticket.clone());
+                ticket
+            }
+        };
+        self.typing_post("sendtyping",json!({
+            "ilink_user_id":peer,"typing_ticket":ticket,"status":if active {1} else {2},"base_info":base_info()
+        })).await?;
+        Ok(())
+    }
+
     async fn discard_stored_token(&self, peer_id: &str, rejected: &str) {
         let mut sync = self.sync.lock().await;
         if sync
@@ -467,6 +528,19 @@ impl WeixinChannel {
 }
 
 impl Channel for WeixinChannel {
+    fn send_typing<'a>(
+        &'a self,
+        chat: &'a ChatKey,
+        context: Option<&'a ReplyContext>,
+        active: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(error) = self.typing_inner(&chat.chat_id, context, active).await {
+                self.tickets.lock().await.remove(&chat.chat_id);
+                tracing::debug!(%error,"weixin typing failed");
+            }
+        })
+    }
     fn kind(&self) -> ChannelKind {
         ChannelKind::Weixin
     }
@@ -708,6 +782,7 @@ pub fn build(config: WeixinConfig, state: Arc<dyn StateStore>) -> Result<Arc<dyn
         account_id,
         state,
         sync: Mutex::new(sync),
+        tickets: Default::default(),
     }))
 }
 

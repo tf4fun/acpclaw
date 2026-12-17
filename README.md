@@ -2,12 +2,13 @@
 
 `acpclaw` connects Weixin (iLink) and QQ Bot v2 text chats to local
 [Agent Client Protocol](https://agentclientprotocol.com/) agents. One daemon
-keeps a stdio process running for each configured agent. Each chat gets its
-own session; group members share the group's conversation for that agent.
+keeps a stdio process running for each configured agent. By default each chat
+gets its own session. In v0.2 you can also share one personal agent session
+across channels and schedule proactive messages.
 
 ```text
 Weixin long poll ─┐
-                  ├─► allowlist → dedup → route → per-chat FIFO → ACP worker
+                  ├─► allowlist → dedup → route → session FIFO → ACP worker
 QQ WebSocket ─────┘                                      │           │
                                                          │      stdio agent
 IM REST replies ◄──────── ordered text chunks ◄───────────┘
@@ -21,10 +22,14 @@ uses `opencode acp`; replace the command if you use another agent.
 ```sh
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
-mkdir -p ~/agents/personal
+acpclaw init-agent personal --dir ~/agents/personal
 cp acpclaw.example.toml acpclaw.toml
 acpclaw check
 ```
+
+`init-agent <name>` defaults to `./agents/<name>`. It creates missing
+`AGENTS.md` and `MEMORY.md` files and prints a pasteable `[[agents]]` entry.
+It works without a config and preserves existing notes.
 
 `check` validates local settings, workspaces, executables and enabled-channel
 credentials without starting agents, contacting services or writing state.
@@ -76,6 +81,11 @@ allow_from = ["peer@im.wechat"]
   `channel` plus either `chat_id` or `peer_id`. Chat routes win over peer
   routes, then channel `default_agent`, then global `default_agent`.
   Unmatched messages are dropped.
+- `session_scope = "per_chat"` (default) groups turns by channel, chat type
+  and chat ID. Members of a group share its conversation for that agent.
+  Use `"shared"` only for trusted chats: everyone routed to that agent shares
+  history, the queue, model selection and session controls. Replies still go
+  to the chat that sent each message.
 - Weixin uses the saved login and returned base URL, or `account_id` with
   `token_env`/`token`. QQ uses `app_id_env`/`app_id` and
   `client_secret_env`/`client_secret`. Choose one source per credential.
@@ -91,9 +101,37 @@ allow_from = ["peer@im.wechat"]
 | `/new` | Wait for earlier turns, then create and save a fresh session. |
 | `/stop` | Cancel the active prompt immediately, keeping queued turns. |
 | `/status` | Show agent, phase, PID, uptime, session, activity and queue depth. |
+| `/model` | Show the current model and IDs advertised by the ACP model selector. |
+| `/model <id>` | Queue a switch to an advertised ID. The choice overrides `model` for this key across `/new` and restarts. |
+| `/jobs` | List schedules and their last run time and outcome since startup. |
 
-Other text goes to the agent. Each chat can queue 32 turns behind its active
-turn. Replies split at 2,000 characters on Weixin and 4,000 on QQ.
+Other text goes to the agent. Each session can queue 32 turns behind its active
+turn. Replies split at 2,000 characters on Weixin and 4,000 on QQ. Typing
+indicators are best-effort on Weixin and QQ DMs.
+
+## Scheduled messages
+
+```toml
+[[schedules]]
+name = "morning"
+agent = "personal"
+cron = "0 8 * * mon-fri"
+prompt = "Summarize today's priorities from MEMORY.md."
+deliver = { channel = "weixin", chat_type = "dm", chat_id = "peer@im.wechat" }
+gate_command = ["test", "-s", "MEMORY.md"]
+```
+
+Give each job a unique name and choose either a positive `every_secs` (first
+run after one interval) or a **UTC** cron expression: minute, hour, day of
+month, month, weekday. Use `*`, lists, ranges, steps, or three-letter month
+and weekday names. Sunday is 0 or 7. If both day fields are restricted,
+either can match.
+
+The optional gate runs as argv in the agent workspace. Exit 0 queues the
+prompt; other exit codes silently mark it `gated`. The agent and delivery
+target are explicit: use an enabled channel and a real peer or group ID.
+Jobs share the interactive session queue, skip overlapping runs and stop
+with the daemon. Delivery depends on the platform allowing proactive sends.
 
 ## Raspberry Pi with runit
 

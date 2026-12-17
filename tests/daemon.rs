@@ -4,8 +4,17 @@ mod support;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::json;
 use std::{fs, time::Duration};
-use support::{Http, bounded};
+use support::{Http, Request, bounded};
 use tokio::process::Command;
+
+async fn typing(req: Request, status: u8) {
+    assert_eq!(req.target, "POST /ilink/bot/sendtyping");
+    assert_eq!(
+        req.body,
+        json!({"ilink_user_id":"peer","status":status,"typing_ticket":"ticket","base_info":{"channel_version":"2.2.0"}})
+    );
+    req.reply(200, json!({"ret":0})).await;
+}
 
 #[tokio::test]
 async fn daemon_round_trip_and_shutdown() {
@@ -64,13 +73,20 @@ allow_from = ["peer"]
             http.expect(poll).await.reply(200, batch("hello")).await;
             let first = http.accept().await;
             let second = http.accept().await;
-            let (next, reply) = if first.target == poll {
+            let (next, config) = if first.target == poll {
                 (first, second)
             } else {
                 (second, first)
             };
             assert_eq!(next.target, poll);
             assert_eq!(next.body["get_updates_buf"], "hello");
+            assert_eq!(config.target, "POST /ilink/bot/getconfig");
+            assert_eq!(config.body,json!({"ilink_user_id":"peer","context_token":"ctx","base_info":{"channel_version":"2.2.0"}}));
+            assert_eq!(config.headers["authorization"],"Bearer fake");
+            config.reply(200,json!({"ret":0,"typing_ticket":"ticket"})).await;
+            typing(http.accept().await,1).await;
+            typing(http.accept().await,2).await;
+            let reply = http.accept().await;
             assert_eq!(reply.target, "POST /ilink/bot/sendmessage");
             assert_eq!(reply.headers["authorization"], "Bearer fake");
             assert_eq!(reply.body["msg"]["to_user_id"], "peer");
@@ -81,7 +97,11 @@ allow_from = ["peer"]
             );
             reply.reply(200, json!({"ret":0})).await;
             next.reply(200, batch("block")).await;
-            let _held = http.expect(poll).await;
+            let first = http.accept().await;
+            let second = http.accept().await;
+            let (held, start) = if first.target == poll {(first,second)} else {(second,first)};
+            assert_eq!(held.target,poll);
+            typing(start,1).await;
             let trace = loop {
                 let trace = fs::read_to_string(&log).unwrap();
                 if trace.contains("\"block\"") {
@@ -98,6 +118,7 @@ allow_from = ["peer"]
                 .unwrap();
             let child = Pid::from_raw(pid.parse().unwrap()).unwrap();
             kill_process(Pid::from_raw(daemon.id().unwrap() as i32).unwrap(), signal).unwrap();
+            typing(http.accept().await,2).await;
             assert!(daemon.wait().await.unwrap().success());
             assert_eq!(test_kill_process(child), Err(rustix::io::Errno::SRCH));
             let trace = fs::read_to_string(&log).unwrap();

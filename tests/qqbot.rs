@@ -173,6 +173,36 @@ async fn gateway_dispatch_rest_heartbeat_and_resume() {
 }
 
 #[tokio::test]
+async fn typing_only_for_dm_start_and_proactive_has_no_reply_id() {
+    bounded(async {
+        let http = Http::bind().await;
+        let channel = build(&http);
+        let client = async {
+            let mut chat = ChatKey {channel:ChannelKind::Qqbot,chat_type:ChatType::Group,chat_id:"a/b".into()};
+            let context = ReplyContext::Qqbot { msg_id:"in".into(),msg_seq:1 };
+            channel.send_typing(&chat, Some(&context),true).await;
+            chat.chat_type = ChatType::Dm;
+            channel.send_typing(&chat,None,true).await;
+            channel.send_typing(&chat,Some(&context),false).await;
+            channel.send_typing(&chat,Some(&context),true).await;
+            channel.send(OutboundMessage{chat,text:"scheduled".into(),reply_context:ReplyContext::Proactive}).await.unwrap();
+        };
+        let server = async {
+            token(&http,"cached",json!(7200)).await;
+            let path = "POST /v2/users/a%2Fb/messages";
+            let req = http.expect(path).await;
+            assert_eq!(req.headers["authorization"],"QQBot cached");
+            assert_eq!(req.body,json!({"msg_type":6,"msg_id":"in","input_notify":{"input_type":1,"input_second":60}}));
+            req.reply(500,json!({"code":1})).await;
+            let req = http.expect(path).await;
+            assert_eq!(req.body,json!({"msg_type":0,"content":"scheduled"}));
+            req.reply(200,json!({})).await;
+        };
+        tokio::join!(client,server);
+    }).await;
+}
+
+#[tokio::test]
 async fn short_ttl_and_revoked_token_refresh() {
     bounded(async {
         let http = Http::bind().await;

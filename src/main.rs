@@ -23,12 +23,49 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create an agent workspace and print its configuration.
+    InitAgent {
+        name: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Start resident workers and enabled channels.
     Run,
     /// Validate configuration, working directories and executables.
     Check,
     /// Obtain and save Weixin credentials by QR login.
     WeixinLogin,
+}
+
+fn init_agent(name: String, dir: Option<PathBuf>) -> Result<()> {
+    use std::io::{ErrorKind, Write};
+    if name.trim().is_empty() || std::path::Path::new(&name).file_name() != Some(name.as_ref()) {
+        bail!("agent name must be a non-blank directory name");
+    }
+    let dir = dir.unwrap_or_else(|| PathBuf::from("agents").join(&name));
+    std::fs::create_dir_all(&dir)?;
+    for (file, text) in [
+        (
+            "AGENTS.md",
+            "# Agent instructions\n\nRead MEMORY.md at the start of each session. Ask before taking irreversible actions.\n",
+        ),
+        (
+            "MEMORY.md",
+            "# Memory\n\nRecord durable preferences and decisions here.\n",
+        ),
+    ] {
+        match std::fs::File::create_new(dir.join(file)) {
+            Ok(mut f) => f.write_all(text.as_bytes())?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    println!(
+        "[[agents]]\nname = {}\nhome_dir = {}\ncommand = [\"opencode\", \"acp\"]",
+        serde_json::to_string(&name)?,
+        serde_json::to_string(&dir.canonicalize()?)?
+    );
+    Ok(())
 }
 
 fn init_tracing(log_level: &str) {
@@ -204,15 +241,17 @@ async fn run_daemon(config: Config) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = Config::load(&cli.config)?;
     match cli.command {
+        Command::InitAgent { name, dir } => init_agent(name, dir),
         Command::Check => {
+            let config = Config::load(&cli.config)?;
             config.validate()?;
             println!("configuration OK ({} agent(s))", config.agents.len());
             Ok(())
         }
-        Command::Run => run_daemon(config).await,
+        Command::Run => run_daemon(Config::load(&cli.config)?).await,
         Command::WeixinLogin => {
+            let config = Config::load(&cli.config)?;
             // Login bootstrap is deliberately independent of agent and
             // other-channel validation: it needs only a valid Weixin base
             // URL and a writable state directory, and it works while the

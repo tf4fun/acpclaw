@@ -542,24 +542,27 @@ impl QqbotChannel {
     }
 
     async fn send_inner(&self, message: OutboundMessage) -> Result<()> {
-        let (msg_id, msg_seq) = match &message.reply_context {
-            ReplyContext::Qqbot { msg_id, msg_seq } => (msg_id.clone(), *msg_seq),
+        let mut body = json!({"content":message.text,"msg_type":0});
+        match &message.reply_context {
+            ReplyContext::Proactive => {}
+            ReplyContext::Qqbot { msg_id, msg_seq } => {
+                body["msg_id"] = json!(msg_id);
+                body["msg_seq"] = json!(msg_seq);
+            }
             ReplyContext::Weixin { .. } => {
                 bail!("qqbot send: outbound message carries a weixin reply context")
             }
         };
-        let segment = percent_encode_segment(&message.chat.chat_id);
-        let path = match message.chat.chat_type {
+        self.post_message(&message.chat, body).await
+    }
+
+    async fn post_message(&self, chat: &ChatKey, body: Value) -> Result<()> {
+        let segment = percent_encode_segment(&chat.chat_id);
+        let path = match chat.chat_type {
             ChatType::Dm => format!("v2/users/{segment}/messages"),
             ChatType::Group => format!("v2/groups/{segment}/messages"),
         };
         let url = format!("{}/{}", self.api_base.trim_end_matches('/'), path);
-        let body = json!({
-            "content": message.text,
-            "msg_type": 0,
-            "msg_id": msg_id,
-            "msg_seq": msg_seq,
-        });
 
         let mut force_refresh = false;
         loop {
@@ -655,6 +658,24 @@ fn build_group_message(data: &Value) -> Option<InboundMessage> {
 }
 
 impl Channel for QqbotChannel {
+    fn send_typing<'a>(
+        &'a self,
+        chat: &'a ChatKey,
+        context: Option<&'a ReplyContext>,
+        active: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(ReplyContext::Qqbot { msg_id, .. }) = context else {
+                return;
+            };
+            if active && chat.chat_type == ChatType::Dm && !msg_id.trim().is_empty() {
+                let body = json!({"msg_type":6,"msg_id":msg_id,"input_notify":{"input_type":1,"input_second":60}});
+                if let Err(error) = self.post_message(chat, body).await {
+                    tracing::debug!(%error,"qqbot typing failed");
+                }
+            }
+        })
+    }
     fn kind(&self) -> ChannelKind {
         ChannelKind::Qqbot
     }

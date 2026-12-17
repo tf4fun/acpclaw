@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::types::{ChannelKind, InboundMessage, OutboundMessage};
+use crate::types::{ChannelKind, ChatKey, InboundMessage, OutboundMessage, ReplyContext};
 
 pub mod qqbot;
 pub mod weixin;
@@ -20,4 +20,12 @@ pub trait Channel: Send + Sync {
         shutdown: CancellationToken,
     ) -> BoxFuture<'_, Result<()>>;
     fn send(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>>;
+    fn send_typing<'a>(
+        &'a self,
+        _chat: &'a ChatKey,
+        _reply_context: Option<&'a ReplyContext>,
+        _active: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::state::WeixinCredentials;
-use crate::types::ChannelKind;
+use crate::types::{ChannelKind, ChatKey, ChatType};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,8 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub default_agent: Option<String>,
     pub agents: Vec<AgentConfig>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleConfig>,
     #[serde(default)]
     pub channels: Channels,
 }
@@ -189,6 +191,29 @@ impl Config {
         }
 
         check_agent_ref(self.default_agent.as_deref(), "default_agent", &names)?;
+        let mut jobs = HashSet::new();
+        for (i, job) in self.schedules.iter().enumerate() {
+            if job.name.trim().is_empty() || !jobs.insert(job.name.trim()) {
+                bail!("schedules[{i}].name: must be unique and non-blank");
+            }
+            check_agent_ref(Some(&job.agent), &format!("schedules[{i}].agent"), &names)?;
+            if job.prompt.trim().is_empty() {
+                bail!("schedules[{i}].prompt: must not be blank");
+            }
+            if job.deliver.chat_id.trim().is_empty() {
+                bail!("schedules[{i}].deliver.chat_id: must not be blank");
+            }
+            if job
+                .gate_command
+                .first()
+                .is_some_and(|s| s.trim().is_empty())
+                || job.gate_command.iter().any(|s| s.contains('\0'))
+            {
+                bail!("schedules[{i}].gate_command: invalid command");
+            }
+            crate::scheduler::Timing::parse(job)
+                .with_context(|| format!("schedules[{i}]: invalid every_secs or cron"))?;
+        }
 
         // --- Weixin channel -------------------------------------------------
         let weixin = &self.channels.weixin;
@@ -578,7 +603,47 @@ fn resolve_config_path(config_path: &Path, raw: &Path) -> Result<PathBuf> {
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ScheduleConfig {
+    pub name: String,
+    pub agent: String,
+    pub every_secs: Option<u64>,
+    pub cron: Option<String>,
+    pub prompt: String,
+    pub deliver: DeliverTarget,
+    #[serde(default)]
+    pub gate_command: Vec<String>,
+}
+
+pub type DeliverTarget = ChatKey;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionScope {
+    #[default]
+    PerChat,
+    Shared,
+}
+
+impl SessionScope {
+    pub(crate) fn key(self, chat: ChatKey) -> ChatKey {
+        match self {
+            Self::PerChat => chat,
+            // Reserved internal key: Weixin only receives DMs, and delivery
+            // targets require nonempty IDs. Never use it as a destination.
+            Self::Shared => ChatKey {
+                channel: ChannelKind::Weixin,
+                chat_type: ChatType::Group,
+                chat_id: String::new(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    #[serde(default)]
+    pub session_scope: SessionScope,
     pub name: String,
     pub home_dir: PathBuf,
     pub command: Vec<String>,
@@ -758,9 +823,11 @@ mod tests {
                 command: vec![executable.to_string_lossy().into_owned()],
                 env: BTreeMap::new(),
                 model: None,
+                session_scope: Default::default(),
                 permission_mode: PermissionMode::AutoApprove,
                 routes: Vec::new(),
             }],
+            schedules: vec![],
             channels: Channels::default(),
         }
     }
@@ -824,6 +891,11 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert_eq!(config.log_level, "info");
         // Default state dir is expanded from `~/`.
+        assert_eq!(config.agents[0].session_scope, SessionScope::PerChat);
+        assert!(config.schedules.is_empty());
+        let shared: Config = toml::from_str(&format!("{body}session_scope = 'shared'")).unwrap();
+        assert_eq!(shared.agents[0].session_scope, SessionScope::Shared);
+        assert!(toml::from_str::<Config>(&format!("{body}session_scope = 'unknown'")).is_err());
         assert!(config.state_dir.is_absolute(), "{:?}", config.state_dir);
         assert!(config.state_dir.ends_with(".local/state/acpclaw"));
         assert_eq!(
@@ -898,6 +970,64 @@ mod tests {
             .err()
             .expect("missing file must fail");
         assert!(format!("{err:#}").contains("failed to read"), "{err:#}");
+    }
+
+    #[test]
+    fn schedules_validate_references_fields_and_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = valid_config(dir.path());
+        let job: ScheduleConfig = toml::from_str(
+            r#"
+            name = "morning"
+            agent = "personal"
+            cron = "0 9 * * mon-fri"
+            prompt = "brief"
+            deliver = { channel="qqbot", chat_type="dm", chat_id="me" }
+        "#,
+        )
+        .unwrap();
+        cfg.schedules = vec![job.clone()];
+        cfg.validate().unwrap();
+        cfg.schedules.push(job.clone());
+        assert!(cfg.validate().is_err());
+        for bad in [
+            ScheduleConfig {
+                name: " ".into(),
+                ..job.clone()
+            },
+            ScheduleConfig {
+                agent: "missing".into(),
+                ..job.clone()
+            },
+            ScheduleConfig {
+                prompt: " ".into(),
+                ..job.clone()
+            },
+            ScheduleConfig {
+                cron: None,
+                ..job.clone()
+            },
+            ScheduleConfig {
+                cron: Some("invalid".into()),
+                ..job.clone()
+            },
+            ScheduleConfig {
+                every_secs: Some(10),
+                ..job.clone()
+            },
+            ScheduleConfig {
+                every_secs: Some(0),
+                cron: None,
+                ..job.clone()
+            },
+            ScheduleConfig {
+                gate_command: vec!["".into()],
+                ..job.clone()
+            },
+        ] {
+            cfg.schedules = vec![bad];
+            assert!(cfg.validate().is_err());
+        }
     }
 
     #[test]

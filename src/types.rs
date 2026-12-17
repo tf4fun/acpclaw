@@ -16,6 +16,7 @@ pub enum ChatType {
 
 /// A group shares one conversation across senders.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChatKey {
     pub channel: ChannelKind,
     pub chat_type: ChatType,
@@ -30,6 +31,7 @@ pub struct TurnKey {
 
 #[derive(Clone)]
 pub enum ReplyContext {
+    Proactive,
     Weixin { context_token: Option<String> },
     Qqbot { msg_id: String, msg_seq: u32 },
 }
@@ -49,8 +51,10 @@ pub struct OutboundMessage {
     pub reply_context: ReplyContext,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SlashCommand {
+    Model(Option<String>),
+    Jobs,
     New,
     Stop,
     Status,
