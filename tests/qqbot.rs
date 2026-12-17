@@ -82,6 +82,98 @@ async fn hello(http: &Http, ws: &TcpListener, resume: bool) -> Socket {
 }
 
 #[tokio::test]
+async fn attachment_only_and_rich_media() {
+    use acpclaw::media;
+    let scenario = async {
+        let http = Http::bind().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel = build(&http);
+        let dir = tempfile::tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel::<InboundMessage>(4);
+        let server = async {
+            token(&http, "cached", json!(7200)).await;
+            let mut socket = hello(&http, &ws, false).await;
+            for (event, target, name, kind) in [
+                ("C2C_MESSAGE_CREATE", "users/user", "photo.PNG", 1),
+                ("GROUP_AT_MESSAGE_CREATE", "groups/group", "data.txt", 4),
+            ] {
+                send(
+                    &mut socket,
+                    json!({"op":0,"t":event,"d":{
+                        "id":"m1","author":{"user_openid":"user","member_openid":"member"},
+                        "group_openid":"group","content":if kind==4 {"<@!123>"} else {""},
+                        "attachments":[{"filename":name,"content_type":"application/octet-stream",
+                            "url":format!("{}/attachment",http.url)}]
+                    }}),
+                )
+                .await;
+                let message = rx.recv().await.unwrap();
+                assert!(message.text.is_empty());
+                let attachment = &message.attachments[0];
+                assert_eq!(attachment.filename, name);
+                assert_eq!(
+                    attachment.content_type.as_deref(),
+                    Some("application/octet-stream")
+                );
+                let download = async {
+                    let req = http.expect("GET /attachment").await;
+                    assert!(!req.headers.contains_key("authorization"));
+                    req.raw(200, "Content-Type: application/octet-stream", b"file")
+                        .await;
+                };
+                let (saved, ()) = tokio::join!(attachment.save(dir.path()), download);
+                let path = saved.unwrap();
+                assert_eq!(path.parent().unwrap(), dir.path().join(".inbox"));
+                assert_eq!(std::fs::read(&path).unwrap(), b"file");
+                let (_, mut paths) =
+                    media::extract(&format!("MEDIA:{}", path.display()), dir.path());
+                let upload = async {
+                    let req = http.expect(&format!("POST /v2/{target}/files")).await;
+                    assert_eq!(req.headers["authorization"], "QQBot cached");
+                    let mut expected =
+                        json!({"file_type":kind,"file_data":"ZmlsZQ==","srv_send_msg":false});
+                    if kind == 4 {
+                        expected["file_name"] = json!(path.file_name().unwrap().to_str().unwrap());
+                    }
+                    assert_eq!(req.body, expected);
+                    let info = json!({"file_info":"uploaded"});
+                    req.reply(
+                        200,
+                        if kind == 4 {
+                            json!({"data":info})
+                        } else {
+                            info
+                        },
+                    )
+                    .await;
+                    let req = http.expect(&format!("POST /v2/{target}/messages")).await;
+                    assert_eq!(req.headers["authorization"], "QQBot cached");
+                    assert_eq!(
+                        req.body,
+                        json!({"msg_id":"m1","msg_seq":1,"msg_type":7,"media":{"file_info":"uploaded"}})
+                    );
+                    req.reply(200, json!({"id":"sent"})).await;
+                };
+                let (result, ()) = tokio::join!(
+                    channel.send_media(
+                        message.chat,
+                        message.reply_context.unwrap(),
+                        paths.pop().unwrap()
+                    ),
+                    upload
+                );
+                result.unwrap();
+            }
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(channel.run(tx, stop.clone()), server);
+        result.unwrap();
+    };
+    bounded(scenario).await;
+}
+
+#[tokio::test]
 async fn gateway_dispatch_rest_heartbeat_and_resume() {
     bounded(async {
         let http = Http::bind().await;

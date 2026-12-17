@@ -20,6 +20,14 @@ pub trait Channel: Send + Sync {
         shutdown: CancellationToken,
     ) -> BoxFuture<'_, Result<()>>;
     fn send(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>>;
+    fn send_media(
+        &self,
+        _chat: ChatKey,
+        _context: ReplyContext,
+        _path: std::path::PathBuf,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { anyhow::bail!("channel does not support media") })
+    }
     fn send_typing<'a>(
         &'a self,
         _chat: &'a ChatKey,

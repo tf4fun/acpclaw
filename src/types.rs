@@ -36,7 +36,18 @@ pub enum ReplyContext {
     Qqbot { msg_id: String, msg_seq: u32 },
 }
 
+/// Deferred until the message has passed admission and reached its turn.
+#[derive(Clone)]
+pub struct InboundAttachment {
+    pub filename: String,
+    pub content_type: Option<String>,
+    pub client: reqwest::Client,
+    pub url: reqwest::Url,
+    pub aes_key: Option<[u8; 16]>,
+}
+
 pub struct InboundMessage {
+    pub attachments: Vec<InboundAttachment>,
     pub chat: ChatKey,
     pub peer_id: String,
     pub msg_id: String,

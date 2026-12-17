@@ -684,6 +684,7 @@ pub struct Channels {
 pub struct WeixinConfig {
     pub enabled: bool,
     pub base_url: String,
+    pub cdn_base_url: String,
     pub token: Option<String>,
     pub token_env: Option<String>,
     pub account_id: Option<String>,
@@ -696,6 +697,7 @@ impl Default for WeixinConfig {
         Self {
             enabled: false,
             base_url: "https://ilinkai.weixin.qq.com".into(),
+            cdn_base_url: "https://novac2c.cdn.weixin.qq.com/c2c".into(),
             token: None,
             token_env: None,
             account_id: None,
@@ -710,7 +712,8 @@ impl WeixinConfig {
     /// a writable state directory, so login can bootstrap a disabled
     /// channel without valid agents or other credentials.
     pub fn validate_base_url(&self) -> Result<()> {
-        validate_http_url(&self.base_url, "channels.weixin.base_url")
+        validate_http_url(&self.base_url, "channels.weixin.base_url")?;
+        validate_http_url(&self.cdn_base_url, "channels.weixin.cdn_base_url")
     }
 
     /// Resolve the configured token (literal or via `token_env`), if any.

@@ -332,6 +332,7 @@ impl Channel for CapturingChannel {
 
 fn inbound(msg_id: &str, text: &str) -> InboundMessage {
     InboundMessage {
+        attachments: vec![],
         chat: chat_key("peer-1"),
         peer_id: "peer-1".to_string(),
         msg_id: msg_id.to_string(),

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_tungstenite::tungstenite::Message;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -21,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::Channel;
 use crate::config::QqbotConfig;
+use crate::media::{self, MediaKind};
+use crate::types::InboundAttachment;
 use crate::types::{ChannelKind, ChatKey, ChatType, InboundMessage, OutboundMessage, ReplyContext};
 
 pub const TOKEN_URL: &str = "https://bots.qq.com/app/getAppAccessToken";
@@ -481,11 +484,11 @@ impl QqbotChannel {
                         GatewayOutcome::Stay
                     }
                     "C2C_MESSAGE_CREATE" => match build_c2c_message(&data) {
-                        Some(message) => self.handoff(inbound, shutdown, message).await,
+                        Some(message) => self.handoff(inbound, shutdown, message, &data).await,
                         None => GatewayOutcome::Stay,
                     },
                     "GROUP_AT_MESSAGE_CREATE" => match build_group_message(&data) {
-                        Some(message) => self.handoff(inbound, shutdown, message).await,
+                        Some(message) => self.handoff(inbound, shutdown, message, &data).await,
                         None => GatewayOutcome::Stay,
                     },
                     _ => GatewayOutcome::Stay,
@@ -526,8 +529,32 @@ impl QqbotChannel {
         &self,
         inbound: &mpsc::Sender<InboundMessage>,
         shutdown: &CancellationToken,
-        message: InboundMessage,
+        mut message: InboundMessage,
+        data: &Value,
     ) -> GatewayOutcome {
+        for item in data["attachments"].as_array().into_iter().flatten() {
+            let Some(raw) = item["url"].as_str() else {
+                continue;
+            };
+            let url = if raw.starts_with("//") {
+                format!("https:{raw}")
+            } else {
+                raw.into()
+            };
+            let Ok(url) = reqwest::Url::parse(&url) else {
+                continue;
+            };
+            message.attachments.push(InboundAttachment {
+                filename: item["filename"].as_str().unwrap_or("attachment").into(),
+                content_type: item["content_type"].as_str().map(str::to_owned),
+                client: self.client.clone(),
+                url,
+                aes_key: None,
+            });
+        }
+        if message.text.trim().is_empty() && message.attachments.is_empty() {
+            return GatewayOutcome::Stay;
+        }
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => GatewayOutcome::Shutdown,
@@ -541,9 +568,13 @@ impl QqbotChannel {
         }
     }
 
-    async fn send_inner(&self, message: OutboundMessage) -> Result<()> {
-        let mut body = json!({"content":message.text,"msg_type":0});
-        match &message.reply_context {
+    async fn send_inner(
+        &self,
+        chat: &ChatKey,
+        context: &ReplyContext,
+        mut body: Value,
+    ) -> Result<()> {
+        match context {
             ReplyContext::Proactive => {}
             ReplyContext::Qqbot { msg_id, msg_seq } => {
                 body["msg_id"] = json!(msg_id);
@@ -553,14 +584,15 @@ impl QqbotChannel {
                 bail!("qqbot send: outbound message carries a weixin reply context")
             }
         };
-        self.post_message(&message.chat, body).await
+        self.post(chat, "messages", body).await?;
+        Ok(())
     }
 
-    async fn post_message(&self, chat: &ChatKey, body: Value) -> Result<()> {
+    async fn post(&self, chat: &ChatKey, endpoint: &str, body: Value) -> Result<Value> {
         let segment = percent_encode_segment(&chat.chat_id);
         let path = match chat.chat_type {
-            ChatType::Dm => format!("v2/users/{segment}/messages"),
-            ChatType::Group => format!("v2/groups/{segment}/messages"),
+            ChatType::Dm => format!("v2/users/{segment}/{endpoint}"),
+            ChatType::Group => format!("v2/groups/{segment}/{endpoint}"),
         };
         let url = format!("{}/{}", self.api_base.trim_end_matches('/'), path);
 
@@ -599,7 +631,7 @@ impl QqbotChannel {
             if !status.is_success() {
                 bail!("qqbot REST send failed with HTTP {status}");
             }
-            return Ok(());
+            return Ok(parsed.unwrap_or(Value::Null));
         }
     }
 }
@@ -619,6 +651,7 @@ fn build_c2c_message(data: &Value) -> Option<InboundMessage> {
         .and_then(value_to_string)
         .unwrap_or_default();
     Some(InboundMessage {
+        attachments: vec![],
         chat: ChatKey {
             channel: ChannelKind::Qqbot,
             chat_type: ChatType::Dm,
@@ -641,10 +674,8 @@ fn build_group_message(data: &Value) -> Option<InboundMessage> {
         .and_then(value_to_string)
         .unwrap_or_default();
     let text = strip_group_mention(&content).to_string();
-    if text.trim().is_empty() {
-        return None;
-    }
     Some(InboundMessage {
+        attachments: vec![],
         chat: ChatKey {
             channel: ChannelKind::Qqbot,
             chat_type: ChatType::Group,
@@ -670,7 +701,7 @@ impl Channel for QqbotChannel {
             };
             if active && chat.chat_type == ChatType::Dm && !msg_id.trim().is_empty() {
                 let body = json!({"msg_type":6,"msg_id":msg_id,"input_notify":{"input_type":1,"input_second":60}});
-                if let Err(error) = self.post_message(chat, body).await {
+                if let Err(error) = self.post(chat, "messages", body).await {
                     tracing::debug!(%error,"qqbot typing failed");
                 }
             }
@@ -718,7 +749,47 @@ impl Channel for QqbotChannel {
     }
 
     fn send(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { self.send_inner(message).await })
+        Box::pin(async move {
+            self.send_inner(
+                &message.chat,
+                &message.reply_context,
+                json!({"content":message.text,"msg_type":0}),
+            )
+            .await
+        })
+    }
+
+    fn send_media(
+        &self,
+        chat: ChatKey,
+        context: ReplyContext,
+        path: std::path::PathBuf,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let upload = media::read(&path).await?;
+            let file_type = match upload.kind {
+                MediaKind::Image => 1,
+                MediaKind::Video => 2,
+                MediaKind::Voice => 3,
+                MediaKind::File => 4,
+            };
+            let mut body = json!({"file_type":file_type,"srv_send_msg":false,"file_data":STANDARD.encode(upload.bytes)});
+            if file_type == 4 {
+                body["file_name"] = json!(upload.name);
+            }
+            let result = self.post(&chat, "files", body).await?;
+            let info = result["file_info"]
+                .as_str()
+                .or_else(|| result["data"]["file_info"].as_str())
+                .filter(|s| !s.is_empty())
+                .context("qqbot upload missing file_info")?;
+            self.send_inner(
+                &chat,
+                &context,
+                json!({"msg_type":7,"media":{"file_info":info}}),
+            )
+            .await
+        })
     }
 }
 

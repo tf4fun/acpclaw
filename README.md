@@ -1,6 +1,6 @@
 # acpclaw
 
-`acpclaw` connects Weixin (iLink) and QQ Bot v2 text chats to local
+`acpclaw` connects Weixin (iLink) and QQ Bot v2 chats to local
 [Agent Client Protocol](https://agentclientprotocol.com/) agents. One daemon
 keeps a stdio process running for each configured agent. By default each chat
 gets its own session. In v0.2 you can also share one personal agent session
@@ -11,7 +11,7 @@ Weixin long poll ─┐
                   ├─► allowlist → dedup → route → session FIFO → ACP worker
 QQ WebSocket ─────┘                                      │           │
                                                          │      stdio agent
-IM REST replies ◄──────── ordered text chunks ◄───────────┘
+IM REST replies ◄──────── text chunks + media ◄───────────┘
 ```
 
 ## Quick start
@@ -93,6 +93,31 @@ allow_from = ["peer@im.wechat"]
   cursors and peer tokens are stored in private JSON files (0600). Queued
   messages are in memory. Crashed workers restart and try to reload sessions;
   interrupted prompts are not replayed.
+
+## Images and files (v0.3)
+
+Send an attachment with or without text. When the routed turn starts,
+acpclaw saves each download under `<agent.home_dir>/.inbox/` with a unique,
+sanitized filename. The agent receives your text and a line such as
+`[Attachment saved: /srv/agent/.inbox/…-chart.png (image/png)]`.
+Files stay there until removed. The limit is 25 MiB per file in either direction.
+
+To return files, ask the agent to put one `MEDIA:` directive per line in
+its final reply. For example:
+
+```text
+Here are the chart and the source data.
+MEDIA:/srv/agent/chart.png
+MEDIA:exports/data.csv
+```
+
+Relative paths start at the agent's `home_dir`. The chat receives the
+remaining text first, followed by native attachments in order. A reply
+can consist solely of directives. Absolute paths can reference files
+outside the workspace that the daemon can read.
+
+Weixin uses `https://novac2c.cdn.weixin.qq.com/c2c` by default. To override
+it, set `cdn_base_url` under `[channels.weixin]`.
 
 ## Chat commands
 

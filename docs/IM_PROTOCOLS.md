@@ -103,6 +103,33 @@ use `sendmessage` with the saved peer context token when available.
 
 ---
 
+### 1.5 Media (v0.3)
+
+In `getupdates`, types 2/3/4/5 carry `image_item`, `voice_item`, `file_item`
+and `video_item` respectively. GET `media.full_url` or
+`{cdn_base_url}/download?encrypted_query_param={encoded media.encrypt_query_param}`.
+The default CDN base is `https://novac2c.cdn.weixin.qq.com/c2c`.
+Decrypt AES-128-ECB with PKCS#7 padding using `image_item.aeskey` (hex)
+first, otherwise `media.aes_key` (base64 of 16 bytes or 32 hex characters).
+Keep the original bytes when no key is supplied.
+
+For each outbound file:
+
+1. POST `/ilink/bot/getuploadurl` with `base_info`, random 16-byte hex
+   `filekey`, `to_user_id`, `media_type` (1 image, 2 video, 3 file),
+   `rawsize`, lowercase hex `rawfilemd5`, padded `filesize` (always add
+   1–16 bytes), `no_need_thumb: true` and a fresh 16-byte hex `aeskey`.
+2. POST the encrypted bytes as `application/octet-stream` to `upload_full_url`
+   or `{cdn_base_url}/upload?encrypted_query_param={encoded upload_param}&filekey={filekey}`.
+   CDN requests omit the bot authorization header.
+3. Send one item via §1.3, reusing the upload on stale-token retry.
+   Its `media` contains `encrypt_type: 1`, `encrypt_query_param` from
+   `x-encrypted-param` and `aes_key` **base64 of the 32 lowercase ASCII hex
+   characters**. Type 2 `image_item.mid_size` and type 5 `video_item.video_size`
+   count ciphertext bytes; video also includes `play_length: 0` and
+   `video_md5` of the plaintext. Type 4 `file_item` carries `file_name`
+   and `len` (decimal plaintext size as a string).
+
 ## 2. QQ Bot (Tencent Official QQ Bot API v2)
 
 - **Token Endpoint**: `POST https://bots.qq.com/app/getAppAccessToken`
@@ -162,3 +189,26 @@ For a DM with an inbound message ID, send a best-effort
 ```
 
 Send only at prompt start. There is no group, proactive or stop notification.
+
+### 2.4 Rich media (v0.3)
+
+Both message dispatches accept `d.attachments[]` with `url`, `filename`
+and `content_type`, even without text after mention stripping. Prefix `//`
+URLs with `https:` and download without QQ authorization.
+
+Using the same authenticated DM or group prefix as §2.2, POST `/files` with
+`file_type` (1 image, 2 video, 3 SILK/AMR, 4 file), `srv_send_msg: false`,
+base64 `file_data` and, for type 4, `file_name`. Read `file_info` or
+`data.file_info`, then POST `/messages`:
+
+```json
+{"msg_type":7,"media":{"file_info":"<opaque value>"},"msg_id":"<inbound id>","msg_seq":2}
+```
+
+Continue `msg_seq` after text chunks. Scheduled sends omit both reply fields.
+
+On both channels, admitted attachments land in `<agent.home_dir>/.inbox/`
+and the ACP prompt includes their absolute paths and MIME types. Standalone
+`MEDIA:/path` lines in completed agent replies are removed before chunking;
+files follow the text in directive order. Relative paths resolve from
+`home_dir`. The plaintext limit is 25 MiB per file.

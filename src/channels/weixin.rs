@@ -21,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::Channel;
 use crate::config::WeixinConfig;
+use crate::media::{self, MediaKind};
 use crate::state::{StateStore, WeixinCredentials, WeixinSync};
+use crate::types::InboundAttachment;
 use crate::types::{ChannelKind, ChatKey, ChatType, InboundMessage, OutboundMessage, ReplyContext};
 
 pub const CHANNEL_VERSION: &str = "2.2.0";
@@ -314,10 +316,34 @@ pub async fn login(config: &WeixinConfig, state: Arc<dyn StateStore>) -> Result<
 // Channel
 // ---------------------------------------------------------------------------
 
+fn parse_aes_key(item: &Value) -> Result<Option<[u8; 16]>> {
+    let encoded = if let Some(hex) = item["aeskey"].as_str().filter(|s| !s.is_empty()) {
+        hex.as_bytes().to_vec()
+    } else if let Some(key) = item["media"]["aes_key"].as_str().filter(|s| !s.is_empty()) {
+        let raw = BASE64_STANDARD.decode(key)?;
+        if raw.len() == 16 {
+            return Ok(Some(raw.try_into().unwrap()));
+        }
+        raw
+    } else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        encoded.len() == 32 && encoded.iter().all(u8::is_ascii_hexdigit),
+        "invalid iLink AES key"
+    );
+    let mut key = [0; 16];
+    for (byte, pair) in key.iter_mut().zip(encoded.chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+    }
+    Ok(Some(key))
+}
+
 struct WeixinChannel {
     tickets: Mutex<std::collections::HashMap<String, String>>,
     client: reqwest::Client,
     base_url: String,
+    cdn_base_url: String,
     token: String,
     account_id: String,
     state: Arc<dyn StateStore>,
@@ -325,7 +351,123 @@ struct WeixinChannel {
 }
 
 impl WeixinChannel {
-    async fn typing_post(&self, endpoint: &str, body: Value) -> Result<Value> {
+    fn cdn_url(
+        &self,
+        full: &Value,
+        endpoint: &str,
+        param: &Value,
+        filekey: Option<&str>,
+    ) -> Result<reqwest::Url> {
+        if let Some(url) = full.as_str().filter(|s| !s.is_empty()) {
+            return Ok(reqwest::Url::parse(url)?);
+        }
+        let mut url = reqwest::Url::parse(&format!("{}/{endpoint}", self.cdn_base_url))?;
+        let param = param
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("missing iLink CDN parameter")?;
+        url.query_pairs_mut()
+            .append_pair("encrypted_query_param", param);
+        if let Some(key) = filekey {
+            url.query_pairs_mut().append_pair("filekey", key);
+        }
+        Ok(url)
+    }
+
+    fn attachment(&self, entry: &Value) -> Result<Option<InboundAttachment>> {
+        let (field, name, mime) = match entry["type"].as_i64() {
+            Some(2) => ("image_item", "image.jpg", "image/jpeg"),
+            Some(3) => ("voice_item", "voice.silk", "audio/silk"),
+            Some(4) => ("file_item", "attachment", "application/octet-stream"),
+            Some(5) => ("video_item", "video.mp4", "video/mp4"),
+            _ => return Ok(None),
+        };
+        let item = &entry[field];
+        let media = &item["media"];
+        let url = self.cdn_url(
+            &media["full_url"],
+            "download",
+            &media["encrypt_query_param"],
+            None,
+        )?;
+        Ok(Some(InboundAttachment {
+            client: self.client.clone(),
+            url,
+            filename: item["file_name"].as_str().unwrap_or(name).into(),
+            content_type: Some(item["content_type"].as_str().unwrap_or(mime).into()),
+            aes_key: parse_aes_key(item)?,
+        }))
+    }
+
+    async fn upload(&self, peer: &str, path: &std::path::Path) -> Result<Value> {
+        let upload = media::read(path).await?;
+        let media_type = match upload.kind {
+            MediaKind::Image => 1,
+            MediaKind::Video => 2,
+            MediaKind::File | MediaKind::Voice => 3,
+        };
+        let rawsize = upload.bytes.len();
+        let (aeskey, filekey, digest, ciphertext) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                use std::io::Read;
+                let mut random = [[0u8; 16]; 2];
+                std::fs::File::open("/dev/urandom")?.read_exact(random.as_flattened_mut())?;
+                let [key, id] = random;
+                Ok((
+                    media::hex(&key),
+                    media::hex(&id),
+                    media::md5(&upload.bytes),
+                    media::encrypt(upload.bytes, key),
+                ))
+            })
+            .await??;
+        let size = ciphertext.len();
+        let result = self
+            .post_json(
+                "getuploadurl",
+                json!({
+                    "filekey":filekey,"media_type":media_type,"to_user_id":peer,
+                    "rawsize":rawsize,"rawfilemd5":digest,"filesize":size,
+                    "no_need_thumb":true,"aeskey":aeskey,"base_info":base_info(),
+                }),
+            )
+            .await?;
+        let url = self.cdn_url(
+            &result["upload_full_url"],
+            "upload",
+            &result["upload_param"],
+            Some(&filekey),
+        )?;
+        let response = self
+            .client
+            .post(url)
+            .header("Content-Type", "application/octet-stream")
+            .body(ciphertext)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        let param = response
+            .headers()
+            .get("x-encrypted-param")
+            .context("missing x-encrypted-param")?
+            .to_str()?;
+        anyhow::ensure!(!param.is_empty(), "empty x-encrypted-param");
+        // iLink expects base64 of the ASCII hex string, not of the raw key.
+        let media = json!({"aes_key":BASE64_STANDARD.encode(aeskey),"encrypt_type":1,"encrypt_query_param":param});
+        Ok(match media_type {
+            1 => json!({"type":2,"image_item":{"media":media,"mid_size":size}}),
+            2 => {
+                json!({"type":5,"video_item":{"media":media,"video_size":size,"play_length":0,"video_md5":digest}})
+            }
+            _ => {
+                json!({"type":4,"file_item":{"media":media,"file_name":upload.name,"len":rawsize.to_string()}})
+            }
+        })
+    }
+
+    async fn post_json(&self, endpoint: &str, body: Value) -> Result<Value> {
         let result: Value = self
             .client
             .post(format!("{}/ilink/bot/{endpoint}", self.base_url))
@@ -360,7 +502,7 @@ impl WeixinChannel {
                     _ => self.sync.lock().await.context_tokens.get(peer).cloned(),
                 };
                 let response = self
-                    .typing_post(
+                    .post_json(
                         "getconfig",
                         json!({
                             "ilink_user_id":peer, "context_token":token, "base_info":base_info()
@@ -379,7 +521,7 @@ impl WeixinChannel {
                 ticket
             }
         };
-        self.typing_post("sendtyping",json!({
+        self.post_json("sendtyping",json!({
             "ilink_user_id":peer,"typing_ticket":ticket,"status":if active {1} else {2},"base_info":base_info()
         })).await?;
         Ok(())
@@ -406,7 +548,7 @@ impl WeixinChannel {
     async fn post_sendmessage(
         &self,
         peer_id: &str,
-        text: &str,
+        item: &Value,
         context_token: Option<&str>,
         client_id: &str,
     ) -> Result<Value> {
@@ -416,9 +558,7 @@ impl WeixinChannel {
             "client_id": client_id,
             "message_type": 2,
             "message_state": 2,
-            "item_list": [
-                {"type": 1, "text_item": {"text": text}}
-            ],
+            "item_list": [item],
         });
         if let Some(token) = context_token {
             msg["context_token"] = json!(token);
@@ -451,8 +591,7 @@ impl WeixinChannel {
         Ok(parsed)
     }
 
-    async fn send_inner(&self, message: OutboundMessage) -> Result<()> {
-        let peer_id = message.chat.chat_id.clone();
+    async fn send_inner(&self, peer_id: String, context: ReplyContext, item: Value) -> Result<()> {
         let mut context_token = self
             .sync
             .lock()
@@ -460,7 +599,7 @@ impl WeixinChannel {
             .context_tokens
             .get(&peer_id)
             .cloned()
-            .or_else(|| match &message.reply_context {
+            .or_else(|| match &context {
                 ReplyContext::Weixin {
                     context_token: Some(token),
                 } if !token.trim().is_empty() => Some(token.clone()),
@@ -472,12 +611,7 @@ impl WeixinChannel {
 
         loop {
             let body = self
-                .post_sendmessage(
-                    &peer_id,
-                    &message.text,
-                    context_token.as_deref(),
-                    &client_id,
-                )
+                .post_sendmessage(&peer_id, &item, context_token.as_deref(), &client_id)
                 .await?;
             let (code, server_message) = code_and_message(&body);
             match code {
@@ -670,7 +804,15 @@ impl Channel for WeixinChannel {
                         tokens_changed = true;
                     }
                     let text = extract_text(raw);
-                    if text.is_empty() {
+                    let mut attachments = Vec::new();
+                    for entry in raw["item_list"].as_array().into_iter().flatten() {
+                        match self.attachment(entry) {
+                            Ok(Some(attachment)) => attachments.push(attachment),
+                            Ok(None) => (),
+                            Err(_) => tracing::warn!("invalid weixin attachment"),
+                        }
+                    }
+                    if text.is_empty() && attachments.is_empty() {
                         continue;
                     }
                     let msg_id = raw
@@ -678,6 +820,7 @@ impl Channel for WeixinChannel {
                         .and_then(value_to_string)
                         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                     let inbound_message = InboundMessage {
+                        attachments,
                         chat: ChatKey {
                             channel: ChannelKind::Weixin,
                             chat_type: ChatType::Dm,
@@ -717,7 +860,26 @@ impl Channel for WeixinChannel {
     }
 
     fn send(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { self.send_inner(message).await })
+        Box::pin(async move {
+            self.send_inner(
+                message.chat.chat_id,
+                message.reply_context,
+                json!({"type":1,"text_item":{"text":message.text}}),
+            )
+            .await
+        })
+    }
+
+    fn send_media(
+        &self,
+        chat: ChatKey,
+        context: ReplyContext,
+        path: std::path::PathBuf,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let item = self.upload(&chat.chat_id, &path).await?;
+            self.send_inner(chat.chat_id, context, item).await
+        })
     }
 }
 
@@ -778,6 +940,7 @@ pub fn build(config: WeixinConfig, state: Arc<dyn StateStore>) -> Result<Arc<dyn
     Ok(Arc::new(WeixinChannel {
         client,
         base_url: normalize_base_url(&base_url),
+        cdn_base_url: normalize_base_url(&config.cdn_base_url),
         token,
         account_id,
         state,
@@ -789,6 +952,23 @@ pub fn build(config: WeixinConfig, state: Arc<dyn StateStore>) -> Result<Arc<dyn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_key_encodings() {
+        let key = [0xabu8; 16];
+        for encoded in [
+            BASE64_STANDARD.encode(key),
+            BASE64_STANDARD.encode(media::hex(&key)),
+        ] {
+            assert_eq!(
+                parse_aes_key(&json!({"media":{"aes_key":encoded}})).unwrap(),
+                Some(key)
+            );
+        }
+        assert_eq!(parse_aes_key(&json!({"media":{}})).unwrap(), None);
+        assert!(parse_aes_key(&json!({"media":{"aes_key":"YWJj"}})).is_err());
+        assert!(parse_aes_key(&json!({"aeskey":"zz".repeat(16)})).is_err());
+    }
 
     #[test]
     fn stale_session_predicates() {

@@ -17,10 +17,112 @@ fn config(http: &Http) -> WeixinConfig {
     WeixinConfig {
         enabled: true,
         base_url: http.url.clone(),
+        cdn_base_url: http.url.clone(),
         account_id: Some("bot".into()),
         token: Some("secret".into()),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn encrypted_image_inbox_and_native_upload() {
+    use acpclaw::media;
+    let scenario = async {
+        let http = Http::bind().await;
+        let cdn = Http::bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&http);
+        cfg.cdn_base_url = cdn.url.clone();
+        let channel = weixin::build(cfg, state::open(dir.path()).await.unwrap()).unwrap();
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel::<acpclaw::types::InboundMessage>(4);
+        let plain = b"0123456789abcdef";
+        let key = [7u8; 16];
+        let inbound = async {
+            post(&http, "getupdates")
+                .await
+                .reply(
+                    200,
+                    json!({"ret":0,"msgs":[{
+                        "from_user_id":"peer","message_id":"a","item_list":[
+                            {"type":2,"image_item":{"aeskey":media::hex(&key),"media":{
+                                "aes_key":"ignored","encrypt_query_param":"a+b/="}}}
+                        ]
+                    }]}),
+                )
+                .await;
+            let message = rx.recv().await.unwrap();
+            assert_eq!(message.text, "");
+            let _pending = post(&http, "getupdates").await;
+            stop.cancel();
+            let download = async {
+                let req = cdn
+                    .expect("GET /download?encrypted_query_param=a%2Bb%2F%3D")
+                    .await;
+                assert!(!req.headers.contains_key("authorization"));
+                req.raw(
+                    200,
+                    "Content-Type: application/octet-stream",
+                    &media::encrypt(plain.to_vec(), key),
+                )
+                .await;
+            };
+            let (path, ()) = tokio::join!(message.attachments[0].save(dir.path()), download);
+            let path = path.unwrap();
+            assert_eq!(path.parent().unwrap(), dir.path().join(".inbox"));
+            assert_eq!(std::fs::read(&path).unwrap(), plain);
+            path
+        };
+        let (run, path) = tokio::join!(channel.run(tx, stop.clone()), inbound);
+        run.unwrap();
+        let (text, mut paths) = media::extract(&format!("MEDIA:{}", path.display()), dir.path());
+        assert!(text.is_empty());
+        let server = async {
+            let req = post(&http, "getuploadurl").await;
+            let hex = req.body["aeskey"].as_str().unwrap().to_string();
+            let filekey = req.body["filekey"].as_str().unwrap().to_string();
+            assert_eq!(hex.len(), 32);
+            assert_eq!(filekey.len(), 32);
+            let key =
+                std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+            assert_eq!(media::hex(&key), hex);
+            assert_eq!(req.body["rawfilemd5"], "4032af8d61035123906e58e067140cc5");
+            assert_eq!(req.body["rawsize"], 16);
+            assert_eq!(req.body["filesize"], 32);
+            assert_eq!(req.body["media_type"], 1);
+            assert_eq!(req.body["to_user_id"], "peer");
+            assert_eq!(req.body["no_need_thumb"], true);
+            req.reply(200, json!({"ret":0,"upload_param":"a+b="})).await;
+            let req = cdn
+                .expect(&format!(
+                    "POST /upload?encrypted_query_param=a%2Bb%3D&filekey={filekey}"
+                ))
+                .await;
+            assert_eq!(req.headers["content-type"], "application/octet-stream");
+            assert!(!req.headers.contains_key("authorization"));
+            assert_eq!(media::decrypt(req.bytes.clone(), key).unwrap(), plain);
+            req.raw(200, "x-encrypted-param: downloaded", b"").await;
+            for stale in [true, false] {
+                let req = post(&http, "sendmessage").await;
+                let msg = &req.body["msg"];
+                assert_eq!(msg.get("context_token").is_some(), stale);
+                assert_eq!(
+                    msg["item_list"],
+                    json!([{"type":2,"image_item":{"mid_size":32,
+                        "media":{"encrypt_query_param":"downloaded","encrypt_type":1,"aes_key":STANDARD.encode(&hex)}
+                    }}])
+                );
+                req.reply(200, json!({"ret":if stale {-14} else {0}})).await;
+            }
+        };
+        let msg = reply();
+        let (result, ()) = tokio::join!(
+            channel.send_media(msg.chat, msg.reply_context, paths.pop().unwrap()),
+            server
+        );
+        result.unwrap();
+    };
+    bounded(scenario).await;
 }
 
 fn check_app(req: &Request) {

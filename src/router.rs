@@ -214,7 +214,7 @@ pub trait Router: Send {
 
 #[derive(Clone)]
 enum JobKind {
-    Prompt(String),
+    Prompt(String, Vec<crate::types::InboundAttachment>),
     Model(Option<String>),
     NewSession,
 }
@@ -415,8 +415,26 @@ async fn deliver_text(
     text: &str,
     shutdown: &CancellationToken,
 ) -> bool {
-    let parts = chunks(text, channel.max_chars());
-    for (index, chunk) in parts.iter().enumerate() {
+    deliver(channel, chat, base, text, vec![], shutdown).await
+}
+
+async fn deliver(
+    channel: &Arc<dyn Channel>,
+    chat: &ChatKey,
+    base: &ReplyContext,
+    text: &str,
+    paths: Vec<std::path::PathBuf>,
+    shutdown: &CancellationToken,
+) -> bool {
+    enum Part<'a> {
+        Text(&'a str),
+        Media(std::path::PathBuf),
+    }
+    let parts = chunks(text, channel.max_chars())
+        .into_iter()
+        .map(Part::Text)
+        .chain(paths.into_iter().map(Part::Media));
+    for (index, part) in parts.enumerate() {
         if shutdown.is_cancelled() {
             return false;
         }
@@ -430,15 +448,18 @@ async fn deliver_text(
                 msg_seq: u32::try_from(index + 1).unwrap_or(u32::MAX),
             },
         };
-        let outbound = OutboundMessage {
-            chat: chat.clone(),
-            text: (*chunk).to_string(),
-            reply_context,
+        let send = match part {
+            Part::Text(chunk) => channel.send(OutboundMessage {
+                chat: chat.clone(),
+                text: chunk.to_string(),
+                reply_context,
+            }),
+            Part::Media(path) => channel.send_media(chat.clone(), reply_context, path),
         };
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => None,
-            result = channel.send(outbound) => Some(result),
+            result = send => Some(result),
         };
         let Some(result) = result else {
             return false;
@@ -492,12 +513,44 @@ async fn execute_job(
     };
 
     match job.kind {
-        JobKind::Prompt(ref text) => {
+        JobKind::Prompt(ref text, ref attachments) => {
+            let Some(agent) = shared
+                .config
+                .agents
+                .iter()
+                .find(|a| a.name == job.turn.agent)
+            else {
+                return "unavailable";
+            };
+            let mut prompt = text.clone();
+            for attachment in attachments {
+                let result = tokio::select! {
+                    _ = shutdown.cancelled() => return "cancelled",
+                    result = attachment.save(&agent.home_dir) => result,
+                };
+                if !prompt.is_empty() {
+                    prompt.push('\n');
+                }
+                match result {
+                    Ok(path) => {
+                        let mime = attachment
+                            .content_type
+                            .as_deref()
+                            .unwrap_or("application/octet-stream");
+                        prompt.push_str(&format!(
+                            "[Attachment saved: {} ({})]",
+                            path.display(),
+                            mime.escape_default()
+                        ));
+                    }
+                    Err(_) => prompt.push_str("[Attachment could not be saved]"),
+                }
+            }
             // Start typing first, but a slow IM endpoint must not delay
             // registering the prompt for /stop.
             let turn = async {
                 tokio::join!(biased; typing(&job,true), async {
-                    worker.prompt(job.turn.chat.clone(), text.clone()).await
+                    worker.prompt(job.turn.chat.clone(), prompt).await
                 })
                 .1
             };
@@ -512,7 +565,8 @@ async fn execute_job(
             };
             match result {
                 Ok(TurnResult::Completed(text)) => {
-                    if !deliver_text(&channel, &chat, &base, &text, shutdown).await {
+                    let (text, paths) = crate::media::extract(&text, &agent.home_dir);
+                    if !deliver(&channel, &chat, &base, &text, paths, shutdown).await {
                         return "delivery failed";
                     }
                 }
@@ -694,7 +748,7 @@ fn enqueue_schedule(
         turn: turn_key(&shared.config, &schedule.agent, &schedule.deliver),
         chat: schedule.deliver.clone(),
         schedule: Some(status.clone()),
-        kind: JobKind::Prompt(schedule.prompt.clone()),
+        kind: JobKind::Prompt(schedule.prompt.clone(), vec![]),
         reply_base: ReplyContext::Proactive,
         channel: Arc::clone(&channel),
     };
@@ -720,7 +774,7 @@ async fn handle_message(
         );
         return;
     };
-    if message.text.trim().is_empty() {
+    if message.text.trim().is_empty() && message.attachments.is_empty() {
         return;
     }
     if !channel_allows(&shared.config, message.chat.channel, &message.peer_id) {
@@ -757,7 +811,12 @@ async fn handle_message(
     };
 
     let base = reply_base_for(&message);
-    let kind = match parse_command(&message.text) {
+    let command = if message.attachments.is_empty() {
+        parse_command(&message.text)
+    } else {
+        None
+    };
+    let kind = match command {
         // `/stop` and `/status` bypass the FIFO so they stay responsive
         // while a turn for this chat is in flight.
         Some(SlashCommand::Stop) => {
@@ -788,7 +847,7 @@ async fn handle_message(
         // Model changes and /new are FIFO barriers.
         Some(SlashCommand::New) => JobKind::NewSession,
         Some(SlashCommand::Model(id)) => JobKind::Model(id),
-        None => JobKind::Prompt(message.text),
+        None => JobKind::Prompt(message.text, message.attachments),
     };
     let job = Job {
         turn: turn.clone(),
@@ -936,6 +995,7 @@ mod tests {
         text: &str,
     ) -> InboundMessage {
         InboundMessage {
+            attachments: vec![],
             chat: chat(kind, chat_type, chat_id),
             peer_id: peer_id.to_string(),
             msg_id: msg_id.to_string(),
@@ -1281,6 +1341,12 @@ mod tests {
                 if text == "long-text" {
                     return Ok(TurnResult::Completed("1234567890ABCDEF".into()));
                 }
+                if let Some(path) = text
+                    .strip_prefix("[Attachment saved: ")
+                    .and_then(|s| s.strip_suffix(" (image/png)]"))
+                {
+                    return Ok(TurnResult::Completed(format!("received\nMEDIA:{path}")));
+                }
                 Ok(TurnResult::Completed(format!("echo:{text}")))
             })
         }
@@ -1332,6 +1398,7 @@ mod tests {
     }
 
     struct FakeChannel {
+        media: Mutex<Vec<(PathBuf, ReplyContext)>>,
         typing: Mutex<Vec<bool>>,
         kind: ChannelKind,
         max: NonZeroUsize,
@@ -1343,6 +1410,7 @@ mod tests {
     impl FakeChannel {
         fn new(kind: ChannelKind, max: usize) -> Arc<Self> {
             Arc::new(Self {
+                media: Default::default(),
                 typing: Default::default(),
                 kind,
                 max: NonZeroUsize::new(max).unwrap(),
@@ -1381,6 +1449,15 @@ mod tests {
     }
 
     impl Channel for FakeChannel {
+        fn send_media(
+            &self,
+            _: ChatKey,
+            context: ReplyContext,
+            path: PathBuf,
+        ) -> BoxFuture<'_, Result<()>> {
+            self.media.lock().unwrap().push((path, context));
+            Box::pin(async { Ok(()) })
+        }
         fn send_typing<'a>(
             &'a self,
             _chat: &'a ChatKey,
@@ -1487,6 +1564,52 @@ mod tests {
     }
 
     // ---- async router behaviour -------------------------------------------
+
+    #[tokio::test]
+    async fn attachment_only_prompt_and_native_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = router_config();
+        config.agents[0].home_dir = dir.path().into();
+        let worker = FakeWorker::new(false);
+        let channel = FakeChannel::new(ChannelKind::Qqbot, 100);
+        let (tx, stop, handle) = spawn_router(config, pool_with(&worker), vec![channel.clone()]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut message = dm(ChannelKind::Qqbot, "user", "m1", "");
+        message.attachments.push(crate::types::InboundAttachment {
+            filename: "../image.png".into(),
+            content_type: Some("image/png".into()),
+            client: reqwest::Client::new(),
+            url: format!("http://{}/file", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            aes_key: None,
+        });
+        tx.send(message).await.unwrap();
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        stream.read_exact(&mut [0; 4]).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+            .unwrap();
+        wait_until(|| !channel.media.lock().unwrap().is_empty()).await;
+        assert_eq!(channel.texts(), ["received"]);
+        let (path, context) = channel.media.lock().unwrap()[0].clone();
+        assert_eq!(path.parent().unwrap(), dir.path().join(".inbox"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        assert_eq!(
+            worker.started_texts(),
+            [format!(
+                "[Attachment saved: {} (image/png)]",
+                path.display()
+            )]
+        );
+        assert!(matches!(context,ReplyContext::Qqbot{msg_id,msg_seq:2} if msg_id=="m1"));
+        finish_router(stop, handle).await;
+    }
 
     #[tokio::test]
     async fn prompt_reply_is_chunked_and_qq_sequence_increments() {
