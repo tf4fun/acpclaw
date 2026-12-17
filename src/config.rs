@@ -145,10 +145,12 @@ impl Config {
                     bail!("agents[{index}].env.{key}: value must not contain NUL bytes");
                 }
             }
-            if let Some(model) = &agent.model {
-                if model.trim().is_empty() {
-                    bail!("agents[{index}].model: must not be blank");
-                }
+            if agent
+                .model
+                .as_deref()
+                .is_some_and(|model| model.trim().is_empty())
+            {
+                bail!("agents[{index}].model: must not be blank");
             }
 
             for (route_index, route) in agent.routes.iter().enumerate() {
@@ -189,10 +191,12 @@ impl Config {
             "channels.weixin.token",
             "channels.weixin.token_env",
         )?;
-        if let Some(account_id) = &weixin.account_id {
-            if account_id.trim().is_empty() {
-                bail!("channels.weixin.account_id: must not be blank");
-            }
+        if weixin
+            .account_id
+            .as_deref()
+            .is_some_and(|account_id| account_id.trim().is_empty())
+        {
+            bail!("channels.weixin.account_id: must not be blank");
         }
         check_allow_from(weixin.allow_from.as_ref(), "channels.weixin.allow_from")?;
         check_agent_ref(
@@ -377,12 +381,8 @@ fn validate_saved_weixin_credentials(
             path.display()
         );
     }
-    if let Some(selector) = account_selector {
-        if selector != saved.account_id {
-            bail!(
-                "channels.weixin.account_id: selector does not match the saved credentials account"
-            );
-        }
+    if account_selector.is_some_and(|selector| selector != saved.account_id) {
+        bail!("channels.weixin.account_id: selector does not match the saved credentials account");
     }
     Ok(())
 }
@@ -489,16 +489,12 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = env::var_os("HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home));
-        }
+    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
     }
     #[cfg(windows)]
-    if let Some(home) = env::var_os("USERPROFILE") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home));
-        }
+    if let Some(home) = env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
     }
     None
 }
@@ -790,8 +786,8 @@ mod tests {
     fn load_applies_omitted_defaults() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("home")).unwrap();
-        let body = format!("[[agents]]\nname = \"a\"\nhome_dir = \"home\"\ncommand = [\"true\"]\n");
-        let path = write_config(dir.path(), &body);
+        let body = "[[agents]]\nname = \"a\"\nhome_dir = \"home\"\ncommand = [\"true\"]\n";
+        let path = write_config(dir.path(), body);
         let config = Config::load(&path).unwrap();
         assert_eq!(config.log_level, "info");
         // Default state dir is expanded from `~/`.

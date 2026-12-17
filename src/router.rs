@@ -40,23 +40,19 @@ pub fn route(config: &Config, message: &InboundMessage) -> Result<Option<TurnKey
     };
     for agent in &config.agents {
         for route in &agent.routes {
-            if route.channel == message.chat.channel {
-                if let Some(chat_id) = &route.chat_id {
-                    if chat_id == &message.chat.chat_id {
-                        return Ok(make(&agent.name));
-                    }
-                }
+            if route.channel == message.chat.channel
+                && route.chat_id.as_deref() == Some(message.chat.chat_id.as_str())
+            {
+                return Ok(make(&agent.name));
             }
         }
     }
     for agent in &config.agents {
         for route in &agent.routes {
-            if route.channel == message.chat.channel {
-                if let Some(peer_id) = &route.peer_id {
-                    if peer_id == &message.peer_id {
-                        return Ok(make(&agent.name));
-                    }
-                }
+            if route.channel == message.chat.channel
+                && route.peer_id.as_deref() == Some(message.peer_id.as_str())
+            {
+                return Ok(make(&agent.name));
             }
         }
     }
@@ -96,15 +92,13 @@ pub fn chunks(text: &str, max_chars: NonZeroUsize) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let mut count = 0usize;
         let mut hard_split: Option<usize> = None;
         let mut last_break: Option<usize> = None;
-        for (index, ch) in rest.char_indices() {
+        for (count, (index, ch)) in rest.char_indices().enumerate() {
             if count == max {
                 hard_split = Some(index);
                 break;
             }
-            count += 1;
             if index > 0 && ch.is_whitespace() {
                 last_break = Some(index + ch.len_utf8());
             }
@@ -769,10 +763,11 @@ impl Router for RouterImpl {
                 queues.clear();
             }
             while let Some(joined) = joinset.join_next().await {
-                if let Err(error) = joined {
-                    if !error.is_cancelled() {
+                match joined {
+                    Err(error) if !error.is_cancelled() => {
                         tracing::warn!(error = %error, "router queue task failed");
                     }
+                    _ => {}
                 }
             }
             Ok(())
