@@ -2,7 +2,7 @@ mod support;
 
 use acpclaw::{
     channels::{Channel, qqbot},
-    config::QqbotConfig,
+    config::{QqbotConfig, QqbotMarkdownMode},
     types::{ChannelKind, ChatKey, ChatType, InboundMessage, OutboundMessage, ReplyContext},
 };
 use async_tungstenite::{
@@ -23,8 +23,13 @@ use tokio_util::sync::CancellationToken;
 type Socket = WebSocketStream<TokioAdapter<TcpStream>>;
 
 fn build(http: &Http) -> Arc<dyn Channel> {
+    build_mode(http, Default::default())
+}
+
+fn build_mode(http: &Http, markdown_mode: QqbotMarkdownMode) -> Arc<dyn Channel> {
     qqbot::build_with_endpoints(
         QqbotConfig {
+            markdown_mode,
             enabled: true,
             app_id: Some("app".into()),
             client_secret: Some("secret".into()),
@@ -34,6 +39,47 @@ fn build(http: &Http) -> Arc<dyn Channel> {
         &http.url,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn markdown_modes_and_single_plain_fallback() {
+    use QqbotMarkdownMode::*;
+    bounded(async {
+        for (mode, status, code) in [
+            (Default::default(), 200, 0),
+            (Raw, 200, 0),
+            (Native, 200, 0),
+            (Native, 403, 0),
+            (Native, 200, 40001),
+        ] {
+            let http = Http::bind().await;
+            let channel = build_mode(&http, mode);
+            let message = OutboundMessage {
+                chat: ChatKey {channel:ChannelKind::Qqbot, chat_type:ChatType::Dm, chat_id:"peer".into()},
+                text: "**hello**".into(),
+                reply_context: ReplyContext::Qqbot {msg_id:"in".into(),msg_seq:3},
+            };
+            let server = async {
+                token(&http, "cached", json!(7200)).await;
+                let path = "POST /v2/users/peer/messages";
+                let plain = json!({"msg_type":0,"content":"hello","msg_id":"in","msg_seq":3});
+                let req = http.expect(path).await;
+                match mode {
+                    Strip => assert_eq!(req.body, plain),
+                    Raw => assert_eq!(req.body, json!({"msg_type":0,"content":"**hello**","msg_id":"in","msg_seq":3})),
+                    Native => assert_eq!(req.body, json!({"msg_type":2,"markdown":{"content":"**hello**"},"msg_id":"in","msg_seq":3})),
+                }
+                req.reply(status,json!({"code":code})).await;
+                if status != 200 || code != 0 {
+                    let retry = http.expect(path).await;
+                    assert_eq!(retry.body, plain);
+                    retry.reply(200,json!({})).await;
+                }
+            };
+            let (result, ()) = tokio::join!(channel.send(message), server);
+            result.unwrap();
+        }
+    }).await;
 }
 
 async fn token(http: &Http, value: &str, expiry: Value) {

@@ -2,7 +2,7 @@ mod support;
 
 use acpclaw::{
     channels::weixin,
-    config::WeixinConfig,
+    config::{WeixinConfig, WeixinMarkdownMode},
     state,
     types::{ChannelKind, ChatKey, ChatType, OutboundMessage, ReplyContext},
 };
@@ -22,6 +22,38 @@ fn config(http: &Http) -> WeixinConfig {
         token: Some("secret".into()),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn markdown_strip_and_raw() {
+    bounded(async {
+        let http = Http::bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = state::open(dir.path()).await.unwrap();
+        for (mode, expected) in [
+            (Default::default(), "【hello】"),
+            (WeixinMarkdownMode::Raw, "# **hello**"),
+        ] {
+            let mut cfg = config(&http);
+            cfg.markdown_mode = mode;
+            let channel = weixin::build(cfg, store.clone()).unwrap();
+            let message = OutboundMessage {
+                text: "# **hello**".into(),
+                ..reply()
+            };
+            let server = async {
+                let req = post(&http, "sendmessage").await;
+                assert_eq!(
+                    req.body["msg"]["item_list"][0]["text_item"]["text"],
+                    expected
+                );
+                req.reply(200, json!({"ret":0})).await;
+            };
+            let (result, ()) = tokio::join!(channel.send(message), server);
+            result.unwrap();
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

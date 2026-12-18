@@ -679,9 +679,27 @@ pub struct Channels {
     pub qqbot: QqbotConfig,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum WeixinMarkdownMode {
+    #[default]
+    Strip,
+    Raw,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum QqbotMarkdownMode {
+    #[default]
+    Strip,
+    Native,
+    Raw,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WeixinConfig {
+    pub markdown_mode: WeixinMarkdownMode,
     pub enabled: bool,
     pub base_url: String,
     pub cdn_base_url: String,
@@ -695,6 +713,7 @@ pub struct WeixinConfig {
 impl Default for WeixinConfig {
     fn default() -> Self {
         Self {
+            markdown_mode: WeixinMarkdownMode::default(),
             enabled: false,
             base_url: "https://ilinkai.weixin.qq.com".into(),
             cdn_base_url: "https://novac2c.cdn.weixin.qq.com/c2c".into(),
@@ -744,6 +763,7 @@ impl WeixinConfig {
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QqbotConfig {
+    pub markdown_mode: QqbotMarkdownMode,
     pub enabled: bool,
     pub app_id: Option<String>,
     pub app_id_env: Option<String>,
@@ -784,6 +804,19 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn markdown_modes_are_channel_specific() {
+        let defaults: Channels = toml::from_str("").unwrap();
+        assert!(defaults.qqbot.markdown_mode == QqbotMarkdownMode::Strip);
+        assert!(defaults.weixin.markdown_mode == WeixinMarkdownMode::Strip);
+        let modes: Channels =
+            toml::from_str("qqbot.markdown_mode = 'native'\nweixin.markdown_mode = 'raw'").unwrap();
+        assert!(modes.qqbot.markdown_mode == QqbotMarkdownMode::Native);
+        assert!(modes.weixin.markdown_mode == WeixinMarkdownMode::Raw);
+        assert!(toml::from_str::<Channels>("weixin.markdown_mode = 'native'").is_err());
+        assert!(toml::from_str::<Channels>("qqbot.markdown_mode = 'invalid'").is_err());
+    }
 
     fn set_env(name: &str, value: Option<&str>) {
         // SAFETY: tests that mutate the environment hold ENV_LOCK, and the

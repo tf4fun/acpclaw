@@ -77,6 +77,9 @@ This document captures the exact, verified wire formats for the two supported IM
     "base_info": {"channel_version": "2.2.0"}
   }
   ```
+- `[channels.weixin] markdown_mode = "strip"` (default) converts Markdown
+  to plain text after `MEDIA:` extraction and before splitting into 2,000-character
+  chunks. `"raw"` keeps the original text. Both use the same type 1 text item.
 - Error handling:
   - `ret == 0` (and `errcode` absent or `0`) → success.
   - Stale session: `ret` or `errcode` is `-14`, OR (`-2` with `errmsg`/`msg` matching `"prepare failed"` or `"unknown error"`). Retry **once** without `context_token`. If still failing, log error and do not infinite-retry.
@@ -177,7 +180,16 @@ For each outbound file:
   }
   ```
 - Increment `msg_seq` (`1, 2, 3...`) for each chunk replying to the same `msg_id`. Max chunk length ~4000 chars.
-- Scheduled sends use the same endpoint and type `0`, omitting `msg_id` and `msg_seq`.
+- `[channels.qqbot] markdown_mode = "strip"` (default) renders plain text
+  after `MEDIA:` extraction and before chunking. `"raw"` keeps Markdown
+  unchanged. Both use `msg_type: 0`.
+- `"native"` sends Markdown to the same endpoint:
+  ```json
+  {"msg_type":2,"markdown":{"content":"**hello**"},"msg_id":"<inbound msg_id>","msg_seq":1}
+  ```
+  On HTTP failure or a nonzero QQ `code`, retry once with stripped text
+  and `msg_type: 0`, keeping the same `msg_id` and `msg_seq`.
+- Scheduled sends use the configured mode, omitting `msg_id` and `msg_seq`.
 
 ### 2.3 DM typing (v0.2)
 

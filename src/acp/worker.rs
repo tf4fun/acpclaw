@@ -158,6 +158,7 @@ fn model_is_current(info: &ModelInfo, model: &str) -> Result<bool> {
 
 #[derive(Clone)]
 struct SessionSlot {
+    memory_pending: bool,
     model: Option<ModelInfo>,
     session_id: Option<SessionId>,
     prompting: bool,
@@ -168,6 +169,7 @@ struct SessionSlot {
 impl SessionSlot {
     fn new() -> Self {
         Self {
+            memory_pending: false,
             model: None,
             session_id: None,
             prompting: false,
@@ -463,6 +465,7 @@ impl Supervisor {
             }
             let slot = inner.slot(&chat);
             slot.session_id = Some(session_id.clone());
+            slot.memory_pending = is_new;
             slot.model = info;
         }
         Ok((connection, session_id, generation))
@@ -476,6 +479,8 @@ impl Supervisor {
     }
 
     async fn prompt_inner(&self, chat: ChatKey, text: String) -> Result<TurnResult> {
+        let channel = chat.channel;
+        let chat = self.shared.config.session_scope.key(chat);
         let lock = self.shared.chat_lock(&chat);
         let _guard = lock.lock().await;
         if self.shared.shutdown.is_cancelled() {
@@ -499,9 +504,15 @@ impl Supervisor {
         // chunks streamed while the request is pending are captured in
         // order, and only live agent text chunks are appended.
         let collector = Arc::new(Mutex::new(String::new()));
+        let inject = self.shared.lock_inner().slot(&chat).memory_pending;
+        let prompt = if inject {
+            crate::memory::preamble(&self.shared.cwd) + &text
+        } else {
+            text.clone()
+        };
         let request = PromptRequest::new(
             session_id.clone(),
-            vec![ContentBlock::Text(TextContent::new(text))],
+            vec![ContentBlock::Text(TextContent::new(prompt))],
         );
         // Order the synchronous SDK enqueue with /stop. Otherwise cancel
         // can overtake the prompt between the flag check and send_request.
@@ -516,6 +527,7 @@ impl Supervisor {
                 return Ok(TurnResult::Cancelled);
             }
             slot.prompting = true;
+            slot.memory_pending = false;
             inner
                 .collectors
                 .insert(session_id.clone(), collector.clone());
@@ -537,8 +549,14 @@ impl Supervisor {
                 if cancelled || response.stop_reason == StopReason::Cancelled {
                     Ok(TurnResult::Cancelled)
                 } else {
-                    let mut buffer = collector.lock().unwrap_or_else(|e| e.into_inner());
-                    Ok(TurnResult::Completed(std::mem::take(&mut *buffer)))
+                    let reply =
+                        std::mem::take(&mut *collector.lock().unwrap_or_else(|e| e.into_inner()));
+                    if let Err(error) =
+                        crate::memory::append_turn(&self.shared.cwd, channel, &text, &reply).await
+                    {
+                        tracing::warn!(%error, "cannot append conversation");
+                    }
+                    Ok(TurnResult::Completed(reply))
                 }
             }
             Err(error) => {
@@ -620,7 +638,7 @@ impl ResidentWorker for Supervisor {
     }
 
     fn prompt(&self, chat: ChatKey, text: String) -> BoxFuture<'_, Result<TurnResult>> {
-        Box::pin(self.prompt_inner(self.shared.config.session_scope.key(chat), text))
+        Box::pin(self.prompt_inner(chat, text))
     }
 
     fn new_session(&self, chat: ChatKey) -> BoxFuture<'_, Result<SessionId>> {
@@ -998,6 +1016,8 @@ pub(super) async fn start_pool(
         if agent.command.is_empty() {
             bail!("agent `{}` has an empty command", agent.name);
         }
+        crate::memory::ensure_memory_scaffold(&agent.home_dir)
+            .with_context(|| format!("cannot initialize memory for agent `{}`", agent.name))?;
         let shared = Arc::new(Shared::new(agent.clone(), Arc::clone(&state)));
         let worker: Arc<dyn ResidentWorker> = Arc::new(Supervisor {
             shared: Arc::clone(&shared),

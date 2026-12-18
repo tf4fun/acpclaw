@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::Channel;
-use crate::config::QqbotConfig;
+use crate::config::{QqbotConfig, QqbotMarkdownMode};
 use crate::media::{self, MediaKind};
 use crate::types::InboundAttachment;
 use crate::types::{ChannelKind, ChatKey, ChatType, InboundMessage, OutboundMessage, ReplyContext};
@@ -198,6 +198,7 @@ struct GatewaySession {
 }
 
 struct QqbotChannel {
+    markdown_mode: QqbotMarkdownMode,
     client: reqwest::Client,
     token_manager: Arc<TokenManager>,
     api_base: String,
@@ -748,8 +749,25 @@ impl Channel for QqbotChannel {
         })
     }
 
-    fn send(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
+    fn strip_markdown(&self) -> bool {
+        self.markdown_mode == QqbotMarkdownMode::Strip
+    }
+
+    fn send_chunk(&self, mut message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            if self.markdown_mode == QqbotMarkdownMode::Native {
+                let body = json!({"msg_type":2,"markdown":{"content":message.text}});
+                match self
+                    .send_inner(&message.chat, &message.reply_context, body)
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        tracing::warn!(%error, "QQ Markdown failed; retrying as plain text")
+                    }
+                }
+                message.text = crate::format::markdown_to_plain(&message.text);
+            }
             self.send_inner(
                 &message.chat,
                 &message.reply_context,
@@ -826,6 +844,7 @@ pub fn build_with_endpoints(
         client_secret,
     ));
     Ok(Arc::new(QqbotChannel {
+        markdown_mode: config.markdown_mode,
         client,
         token_manager,
         api_base: api_base_url.trim_end_matches('/').to_string(),

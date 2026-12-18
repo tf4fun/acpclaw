@@ -94,6 +94,32 @@ allow_from = ["peer@im.wechat"]
   messages are in memory. Crashed workers restart and try to reload sessions;
   interrupted prompts are not replayed.
 
+## Agent memory
+
+`init-agent` and `run` create missing files under each agent's `home_dir`
+without replacing existing notes, including `MEMORY.md`:
+
+- `memory/index.md` holds core facts and links to topic files.
+- `memory/system/definition.md` tells the agent what to keep and how to prune it.
+
+The first prompt of each new ACP session includes both files in
+`<memory_context>`, up to 16,000 characters per file. This includes `/new`
+and fallback after a failed load. Resuming a session skips injection.
+Edit the files and use `/new` to pick up changes immediately.
+
+Completed prompts and replies, including scheduled turns, are appended to
+`conversations/YYYY-MM-DD.md` (UTC). Search with `grep -n 'topic' conversations/*.md`.
+These plain-text logs and memory files are shared across the agent's chats,
+even with `session_scope = "per_chat"`.
+
+## Reply formatting
+
+Set `markdown_mode` independently in `[channels.weixin]` and `[channels.qqbot]`.
+`"strip"` (default) renders Markdown as plain text, preserving fenced code.
+`"raw"` sends the original Markdown as text. QQ also supports `"native"`
+(`msg_type: 2`), with one plain-text retry if QQ rejects it. Formatting
+runs after `MEDIA:` extraction and before splitting replies into chunks.
+
 ## Images and files (v0.3)
 
 Send an attachment with or without text. When the routed turn starts,

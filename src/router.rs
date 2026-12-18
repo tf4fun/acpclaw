@@ -430,7 +430,8 @@ async fn deliver(
         Text(&'a str),
         Media(std::path::PathBuf),
     }
-    let parts = chunks(text, channel.max_chars())
+    let text = channel.format_text(text);
+    let parts = chunks(&text, channel.max_chars())
         .into_iter()
         .map(Part::Text)
         .chain(paths.into_iter().map(Part::Media));
@@ -449,7 +450,7 @@ async fn deliver(
             },
         };
         let send = match part {
-            Part::Text(chunk) => channel.send(OutboundMessage {
+            Part::Text(chunk) => channel.send_chunk(OutboundMessage {
                 chat: chat.clone(),
                 text: chunk.to_string(),
                 reply_context,
@@ -550,7 +551,7 @@ async fn execute_job(
             // registering the prompt for /stop.
             let turn = async {
                 tokio::join!(biased; typing(&job,true), async {
-                    worker.prompt(job.turn.chat.clone(), prompt).await
+                    worker.prompt(job.chat.clone(), prompt).await
                 })
                 .1
             };
@@ -1339,7 +1340,7 @@ mod tests {
                 }
                 self.prompting.lock().unwrap().remove(&chat);
                 if text == "long-text" {
-                    return Ok(TurnResult::Completed("1234567890ABCDEF".into()));
+                    return Ok(TurnResult::Completed("**1234567890ABCDEF**".into()));
                 }
                 if let Some(path) = text
                     .strip_prefix("[Attachment saved: ")
@@ -1449,6 +1450,10 @@ mod tests {
     }
 
     impl Channel for FakeChannel {
+        fn strip_markdown(&self) -> bool {
+            true
+        }
+
         fn send_media(
             &self,
             _: ChatKey,
@@ -1485,7 +1490,7 @@ mod tests {
             Box::pin(async move { Ok(()) })
         }
 
-        fn send(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
+        fn send_chunk(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
                 self.attempts.fetch_add(1, Ordering::SeqCst);
                 {
@@ -1577,7 +1582,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut message = dm(ChannelKind::Qqbot, "user", "m1", "");
         message.attachments.push(crate::types::InboundAttachment {
-            filename: "../image.png".into(),
+            filename: "../__image__.png".into(),
             content_type: Some("image/png".into()),
             client: reqwest::Client::new(),
             url: format!("http://{}/file", listener.local_addr().unwrap())
@@ -1599,6 +1604,7 @@ mod tests {
         assert_eq!(channel.texts(), ["received"]);
         let (path, context) = channel.media.lock().unwrap()[0].clone();
         assert_eq!(path.parent().unwrap(), dir.path().join(".inbox"));
+        assert!(path.to_string_lossy().ends_with("__image__.png"));
         assert_eq!(std::fs::read(&path).unwrap(), b"abc");
         assert_eq!(
             worker.started_texts(),

@@ -20,7 +20,13 @@ fn bootstrap_without_config_preserves_notes_and_prints_valid_toml() {
                 toml::from_str(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
             assert_eq!(config.agents[0].name, args[0]);
             assert_eq!(config.agents[0].home_dir, path.canonicalize().unwrap());
-            for file in ["AGENTS.md", "MEMORY.md"] {
+            assert!(path.join("conversations").is_dir());
+            for file in [
+                "AGENTS.md",
+                "MEMORY.md",
+                "memory/index.md",
+                "memory/system/definition.md",
+            ] {
                 let text = fs::read_to_string(path.join(file)).unwrap();
                 if first {
                     assert!(!text.is_empty());

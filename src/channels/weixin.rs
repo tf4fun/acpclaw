@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::Channel;
-use crate::config::WeixinConfig;
+use crate::config::{WeixinConfig, WeixinMarkdownMode};
 use crate::media::{self, MediaKind};
 use crate::state::{StateStore, WeixinCredentials, WeixinSync};
 use crate::types::InboundAttachment;
@@ -340,6 +340,7 @@ fn parse_aes_key(item: &Value) -> Result<Option<[u8; 16]>> {
 }
 
 struct WeixinChannel {
+    markdown_mode: WeixinMarkdownMode,
     tickets: Mutex<std::collections::HashMap<String, String>>,
     client: reqwest::Client,
     base_url: String,
@@ -859,7 +860,11 @@ impl Channel for WeixinChannel {
         })
     }
 
-    fn send(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
+    fn strip_markdown(&self) -> bool {
+        self.markdown_mode == WeixinMarkdownMode::Strip
+    }
+
+    fn send_chunk(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.send_inner(
                 message.chat.chat_id,
@@ -938,6 +943,7 @@ pub fn build(config: WeixinConfig, state: Arc<dyn StateStore>) -> Result<Arc<dyn
         .build()
         .context("weixin channel: cannot build HTTP client")?;
     Ok(Arc::new(WeixinChannel {
+        markdown_mode: config.markdown_mode,
         client,
         base_url: normalize_base_url(&base_url),
         cdn_base_url: normalize_base_url(&config.cdn_base_url),

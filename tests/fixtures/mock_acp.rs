@@ -397,7 +397,11 @@ impl Mock {
                     return;
                 };
                 let text = string_field(line, "text").unwrap_or_default();
-                self.handle_prompt(&session_id, &id, &text);
+                // The raw RECV log retains the preamble; only user input triggers mock actions.
+                let user = text.strip_prefix("<memory_context>\n")
+                    .and_then(|s| s.split_once("</memory_context>\n\n"))
+                    .map_or(text.as_str(), |(_, user)| user);
+                self.handle_prompt(&session_id, &id, user);
             }
             Some("session/set_config_option") => {
                 let Some(id) = raw_id(line) else { return };

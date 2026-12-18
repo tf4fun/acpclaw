@@ -43,7 +43,7 @@ fn init_agent(name: String, dir: Option<PathBuf>) -> Result<()> {
         bail!("agent name must be a non-blank directory name");
     }
     let dir = dir.unwrap_or_else(|| PathBuf::from("agents").join(&name));
-    std::fs::create_dir_all(&dir)?;
+    acpclaw::memory::ensure_memory_scaffold(&dir)?;
     for (file, text) in [
         (
             "AGENTS.md",

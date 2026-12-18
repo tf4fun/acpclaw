@@ -145,6 +145,13 @@ fn read_log(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
+fn transcripts(home: &Path) -> String {
+    fs::read_dir(home.join("conversations"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect()
+}
+
 fn count_occurrences(haystack: &str, needle: &str) -> usize {
     haystack.matches(needle).count()
 }
@@ -322,7 +329,7 @@ impl Channel for CapturingChannel {
         Box::pin(async move { Ok(()) })
     }
 
-    fn send(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
+    fn send_chunk(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.sent.lock().unwrap().push(message);
             Ok(())
@@ -442,6 +449,11 @@ async fn shared_fifo_keeps_origins_and_controls_one_session() {
     tx.send(inbound("3", "/stop")).await.unwrap();
     wait_captured(&qq, "cancelled current turn").await;
     wait_captured(&qq, "echo:queued").await;
+    let log = transcripts(&scenario.home);
+    assert!(log.contains("UTC | weixin\nuser: hello\nassistant: echo:hello"));
+    assert!(log.contains("UTC | qqbot\nuser: queued\nassistant: echo:queued"));
+    assert!(!log.contains("<memory_context>"));
+    assert!(!log.contains("user: block"));
     assert_eq!(
         read_log(&scenario.log).matches("\"session/new\"").count(),
         1
@@ -557,7 +569,7 @@ async fn gated_schedules_share_interactive_fifo_and_report_delivery() {
         vec![job("ready"), job("missing"), pending],
     );
     tx.send(inbound("1", "block")).await.unwrap();
-    wait_log_contains(&scenario.log, "\"block\"").await;
+    wait_log_contains(&scenario.log, "</memory_context>\\n\\nblock\"").await;
     tokio::time::timeout(Duration::from_secs(5), async {
         for i in 0.. {
             tx.send(inbound(&format!("jobs-{i}"), "/jobs"))
@@ -579,6 +591,7 @@ async fn gated_schedules_share_interactive_fifo_and_report_delivery() {
     assert!(!read_log(&scenario.log).contains("job-ready"));
     tx.send(inbound("2", "/stop")).await.unwrap();
     wait_captured(&qq, "echo:job-ready").await;
+    assert!(transcripts(&scenario.home).contains("user: job-ready\nassistant: echo:job-ready"));
     tx.send(inbound("3", "/jobs")).await.unwrap();
     wait_captured(&qq, "ready (test-agent): ok (").await;
     assert!(qq.joined().contains(" UTC)"));
@@ -616,6 +629,11 @@ async fn startup_before_first_message_with_cwd_env_and_initialize() {
 
     let text = completed(prompt(&worker, &chat, "hello-world").await.unwrap());
     assert_eq!(text, "echo:hello-world");
+    let first = read_log(&scenario.log);
+    assert!(first.contains("<memory_context>"));
+    assert!(first.contains("# Core Memory"));
+    assert!(first.contains("# Memory rules"));
+    assert!(first.contains("</memory_context>\\n\\nhello-world"));
 
     let status = worker.status(&chat);
     assert_eq!(status.phase, WorkerPhase::Ready);
@@ -640,9 +658,21 @@ async fn startup_before_first_message_with_cwd_env_and_initialize() {
     assert_eq!(session_of(&worker, &chat), session_id);
     let log = read_log(&scenario.log);
     assert_eq!(count_occurrences(&log, "\"initialize\""), 1, "{log}");
+    assert_eq!(log.matches("<memory_context>").count(), 1);
 
     pool.shutdown().await.unwrap();
     wait_pid_dead(pid).await;
+}
+
+#[tokio::test]
+async fn unavailable_transcript_does_not_fail_replies() {
+    let scenario = scenario_with(&[], None, PermissionMode::AutoApprove);
+    fs::write(scenario.home.join("conversations"), "occupied").unwrap();
+    let (pool, _) = start_pool(&scenario).await;
+    let worker = worker_of(&pool);
+    let result = prompt(&worker, &chat_key("chat-1"), "hello").await.unwrap();
+    assert_eq!(completed(result), "echo:hello");
+    pool.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -728,6 +758,8 @@ async fn router_status_and_new_report_live_child_and_persist_new_session() {
     wait_captured(&channel, "echo:again").await;
     let log = read_log(&scenario.log);
     assert_eq!(count_occurrences(&log, "\"session/new\""), 2, "{log}");
+    assert_eq!(log.matches("<memory_context>").count(), 2);
+    assert!(log.contains("</memory_context>\\n\\nagain"));
 
     finish_router(token, handle).await;
     pool.shutdown().await.unwrap();
@@ -997,6 +1029,7 @@ async fn crash_fails_active_turn_once_then_restarts_and_loads_session() {
         .filter(|line| line.contains("\"session/load\"") && line.contains(&session1))
         .collect();
     assert_eq!(load_lines.len(), 1, "{log}");
+    assert_eq!(log.matches("<memory_context>").count(), 1);
 
     pool.shutdown().await.unwrap();
     wait_pid_dead(pid2).await;
@@ -1023,6 +1056,7 @@ async fn rejected_or_unsupported_load_falls_back_to_new_session() {
     let load_pos = log.find("\"session/load\"").expect("load attempted");
     let new_pos = log.find("\"session/new\"").expect("new fallback");
     assert!(load_pos < new_pos, "{log}");
+    assert_eq!(log.matches("<memory_context>").count(), 1);
     let session = session_of(&worker, &chat);
     assert_ne!(session, "sess-old-123");
     assert_eq!(

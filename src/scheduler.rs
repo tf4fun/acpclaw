@@ -135,7 +135,7 @@ impl Cron {
     }
 }
 
-fn utc_date(days: u64) -> (u64, u64, u64) {
+pub(crate) fn utc_date(days: u64) -> (u64, u64, u64) {
     // Gregorian dates repeat every 400 years.
     let mut remaining = days % 146097;
     let mut year = 1970 + days / 146097 * 400;
