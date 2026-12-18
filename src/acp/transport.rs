@@ -5,8 +5,7 @@
 //! the protocol, the stdout reader, the stderr drain and the child wait
 //! together so a natural child exit still drains every accepted frame.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::pin::pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -26,10 +25,7 @@ pub(crate) const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(1);
 /// A spawnable stdio ACP agent: one configured command in one workspace.
 pub(crate) struct StdioTransport {
     agent_name: String,
-    program: String,
-    args: Vec<String>,
-    env: BTreeMap<String, String>,
-    cwd: PathBuf,
+    command: Command,
     /// Filled with the child's pid as soon as it is spawned so the worker
     /// status can report a live pid even while `initialize` is in flight.
     pid_slot: Arc<Mutex<Option<u32>>>,
@@ -38,20 +34,23 @@ pub(crate) struct StdioTransport {
 
 impl StdioTransport {
     pub(crate) fn new(
-        agent_name: String,
-        program: String,
-        args: Vec<String>,
-        env: BTreeMap<String, String>,
-        cwd: PathBuf,
+        agent: &crate::config::AgentConfig,
+        scrub_env: &[String],
+        cwd: &Path,
         pid_slot: Arc<Mutex<Option<u32>>>,
         close_stdin: CancellationToken,
     ) -> Self {
+        let mut command = Command::new(&agent.command[0]);
+        for key in scrub_env {
+            command.env_remove(key);
+        }
+        command
+            .args(&agent.command[1..])
+            .current_dir(cwd)
+            .envs(&agent.env);
         Self {
-            agent_name,
-            program,
-            args,
-            env,
-            cwd,
+            agent_name: agent.name.clone(),
+            command,
             pid_slot,
             close_stdin,
         }
@@ -82,11 +81,8 @@ impl ConnectTo<Client> for StdioTransport {
 
 impl StdioTransport {
     fn spawn_channel(self) -> Result<(Channel, BoxFuture<'static, Result<(), Error>>), Error> {
-        let mut command = Command::new(&self.program);
+        let mut command = self.command;
         command
-            .args(&self.args)
-            .current_dir(&self.cwd)
-            .envs(&self.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

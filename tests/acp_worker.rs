@@ -410,6 +410,36 @@ async fn finish_router(token: CancellationToken, handle: tokio::task::JoinHandle
 // ---------- tests ----------
 
 #[tokio::test]
+async fn channel_secrets_are_scrubbed_before_agent_env() {
+    // Give the pool a real parent environment without mutating parallel tests.
+    if std::env::var_os("MOCK_PARENT_TOKEN").is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "channel_secrets_are_scrubbed_before_agent_env"])
+            .env("MOCK_PARENT_TOKEN", "private")
+            .env("QQ_CLIENT_SECRET", "private")
+            .env("QQ_APP_ID", "parent")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let scenario = scenario_with(&[("QQ_APP_ID", "explicit")], None, PermissionMode::DenyAll);
+    let mut channels = Channels::default();
+    channels.weixin.token_env = Some("MOCK_PARENT_TOKEN".into());
+    let pool = acpclaw::acp::start_with_channels(
+        &[scenario.agent],
+        &channels,
+        state::open(&scenario.state_dir).await.unwrap(),
+    )
+    .await
+    .unwrap();
+    wait_ready_pid(&worker_of(&pool), &chat_key("chat-1")).await;
+    pool.shutdown().await.unwrap();
+    assert!(read_log(&scenario.log).contains("secrets_absent=true explicit_id=true"));
+}
+
+#[tokio::test]
 async fn shared_fifo_keeps_origins_and_controls_one_session() {
     let mut scenario = scenario_with(
         &[("MOCK_ACP_ADVERTISE_MODEL", "1")],

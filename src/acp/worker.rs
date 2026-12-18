@@ -200,6 +200,7 @@ impl Inner {
 
 struct Shared {
     config: AgentConfig,
+    scrub_env: Arc<[String]>,
     /// Absolute workspace path used as both the child cwd and the ACP
     /// session cwd.
     cwd: std::path::PathBuf,
@@ -211,11 +212,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(config: AgentConfig, state: Arc<dyn StateStore>) -> Self {
+    fn new(config: AgentConfig, scrub_env: Arc<[String]>, state: Arc<dyn StateStore>) -> Self {
         let cwd =
             std::fs::canonicalize(&config.home_dir).unwrap_or_else(|_| config.home_dir.clone());
         Self {
             config,
+            scrub_env,
             cwd,
             state,
             inner: Mutex::new(Inner {
@@ -756,11 +758,9 @@ async fn run_generation(shared: Arc<Shared>, generation: u64) -> Result<()> {
     }
     let close_stdin = CancellationToken::new();
     let transport = StdioTransport::new(
-        config.name.clone(),
-        config.command[0].clone(),
-        config.command[1..].to_vec(),
-        config.env.clone(),
-        shared.cwd.clone(),
+        config,
+        &shared.scrub_env,
+        &shared.cwd,
         Arc::clone(&shared.pid_slot),
         close_stdin.clone(),
     );
@@ -1008,8 +1008,10 @@ impl WorkerPool for PoolImpl {
 
 pub(super) async fn start_pool(
     agents: &[AgentConfig],
+    scrub_env: Vec<String>,
     state: Arc<dyn StateStore>,
 ) -> Result<Arc<dyn WorkerPool>> {
+    let scrub_env: Arc<[String]> = scrub_env.into();
     let mut map: HashMap<String, Arc<dyn ResidentWorker>> = HashMap::new();
     let mut pending = Vec::new();
     for agent in agents {
@@ -1018,7 +1020,11 @@ pub(super) async fn start_pool(
         }
         crate::memory::ensure_memory_scaffold(&agent.home_dir)
             .with_context(|| format!("cannot initialize memory for agent `{}`", agent.name))?;
-        let shared = Arc::new(Shared::new(agent.clone(), Arc::clone(&state)));
+        let shared = Arc::new(Shared::new(
+            agent.clone(),
+            Arc::clone(&scrub_env),
+            Arc::clone(&state),
+        ));
         let worker: Arc<dyn ResidentWorker> = Arc::new(Supervisor {
             shared: Arc::clone(&shared),
         });

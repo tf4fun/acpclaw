@@ -753,6 +753,14 @@ impl Channel for QqbotChannel {
         self.markdown_mode == QqbotMarkdownMode::Strip
     }
 
+    fn format_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.strip_markdown() {
+            crate::format::markdown_to_qq_plain(text).into()
+        } else {
+            text.into()
+        }
+    }
+
     fn send_chunk(&self, mut message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             if self.markdown_mode == QqbotMarkdownMode::Native {
@@ -766,7 +774,7 @@ impl Channel for QqbotChannel {
                         tracing::warn!(%error, "QQ Markdown failed; retrying as plain text")
                     }
                 }
-                message.text = crate::format::markdown_to_plain(&message.text);
+                message.text = crate::format::markdown_to_qq_plain(&message.text);
             }
             self.send_inner(
                 &message.chat,

@@ -679,6 +679,23 @@ pub struct Channels {
     pub qqbot: QqbotConfig,
 }
 
+impl Channels {
+    pub(crate) fn secret_env_names(&self) -> Vec<String> {
+        [
+            Some("WEIXIN_TOKEN"),
+            Some("QQ_APP_ID"),
+            Some("QQ_CLIENT_SECRET"),
+            self.weixin.token_env.as_deref(),
+            self.qqbot.app_id_env.as_deref(),
+            self.qqbot.client_secret_env.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect()
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum WeixinMarkdownMode {

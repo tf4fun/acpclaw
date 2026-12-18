@@ -112,7 +112,7 @@ async fn run_daemon(config: Config) -> Result<()> {
     };
     #[cfg(not(unix))]
     let signal = tokio::signal::ctrl_c();
-    let pool = acpclaw::acp::start(&config.agents, store).await?;
+    let pool = acpclaw::acp::start_with_channels(&config.agents, &config.channels, store).await?;
     let router = match router::build(Arc::new(config), Arc::clone(&pool), channels.clone()) {
         Ok(router) => router,
         Err(error) => {

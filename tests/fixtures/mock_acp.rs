@@ -512,6 +512,11 @@ fn main() {
     };
 
     mock.log(&format!("READY pid={pid} cwd={cwd} marker={marker}"));
+    mock.log(&format!(
+        "secrets_absent={} explicit_id={}",
+        env::var_os("QQ_CLIENT_SECRET").is_none() && env::var_os("MOCK_PARENT_TOKEN").is_none(),
+        env::var("QQ_APP_ID").as_deref() == Ok("explicit"),
+    ));
     let _ = writeln!(std::io::stderr(), "mock-acp stderr hello");
     let _ = std::io::stderr().flush();
 

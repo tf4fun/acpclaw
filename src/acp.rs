@@ -11,7 +11,7 @@ use agent_client_protocol::BoxFuture;
 use agent_client_protocol::schema::v1::SessionId;
 use anyhow::Result;
 
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, Channels};
 use crate::state::StateStore;
 use crate::types::ChatKey;
 
@@ -67,5 +67,14 @@ pub async fn start(
     agents: &[AgentConfig],
     state: Arc<dyn StateStore>,
 ) -> Result<Arc<dyn WorkerPool>> {
-    worker::start_pool(agents, state).await
+    start_with_channels(agents, &Channels::default(), state).await
+}
+
+/// Scrub custom channel credential names as well as the defaults.
+pub async fn start_with_channels(
+    agents: &[AgentConfig],
+    channels: &Channels,
+    state: Arc<dyn StateStore>,
+) -> Result<Arc<dyn WorkerPool>> {
+    worker::start_pool(agents, channels.secret_env_names(), state).await
 }
