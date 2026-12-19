@@ -400,7 +400,7 @@ impl WeixinChannel {
         }))
     }
 
-    async fn upload(&self, peer: &str, path: &std::path::Path) -> Result<Value> {
+    async fn upload(&self, peer: &str, path: &media::MediaPath) -> Result<Value> {
         let upload = media::read(path).await?;
         let media_type = match upload.kind {
             MediaKind::Image => 1,
@@ -879,7 +879,7 @@ impl Channel for WeixinChannel {
         &self,
         chat: ChatKey,
         context: ReplyContext,
-        path: std::path::PathBuf,
+        path: crate::media::MediaPath,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let item = self.upload(&chat.chat_id, &path).await?;

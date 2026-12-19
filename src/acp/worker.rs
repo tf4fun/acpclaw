@@ -69,6 +69,7 @@ fn choose_permission_option(
     options: &[PermissionOption],
 ) -> Option<PermissionOptionId> {
     let preferred = match mode {
+        PermissionMode::Ask => return None,
         PermissionMode::AutoApprove => [
             PermissionOptionKind::AllowOnce,
             PermissionOptionKind::AllowAlways,
@@ -179,6 +180,18 @@ impl SessionSlot {
     }
 }
 
+struct ActivePrompt {
+    text: Arc<Mutex<String>>,
+    approval: Option<super::Approval>,
+    end: CancellationToken,
+}
+
+impl Drop for ActivePrompt {
+    fn drop(&mut self) {
+        self.end.cancel();
+    }
+}
+
 struct Inner {
     phase: WorkerPhase,
     started_at: Option<Instant>,
@@ -187,7 +200,7 @@ struct Inner {
     connection: Option<ConnectionTo<Agent>>,
     load_supported: bool,
     sessions: HashMap<ChatKey, SessionSlot>,
-    collectors: HashMap<SessionId, Arc<Mutex<String>>>,
+    collectors: HashMap<SessionId, ActivePrompt>,
 }
 
 impl Inner {
@@ -255,7 +268,7 @@ impl Shared {
     fn append_text(&self, session_id: &SessionId, text: &str) {
         let collector = {
             let inner = self.lock_inner();
-            inner.collectors.get(session_id).cloned()
+            inner.collectors.get(session_id).map(|p| p.text.clone())
         };
         if let Some(collector) = collector {
             let mut buffer = collector.lock().unwrap_or_else(|e| e.into_inner());
@@ -480,7 +493,12 @@ impl Supervisor {
         slot.cancelled = false;
     }
 
-    async fn prompt_inner(&self, chat: ChatKey, text: String) -> Result<TurnResult> {
+    async fn prompt_inner(
+        &self,
+        chat: ChatKey,
+        text: String,
+        approval: Option<super::Approval>,
+    ) -> Result<TurnResult> {
         let channel = chat.channel;
         let chat = self.shared.config.session_scope.key(chat);
         let lock = self.shared.chat_lock(&chat);
@@ -518,6 +536,8 @@ impl Supervisor {
         );
         // Order the synchronous SDK enqueue with /stop. Otherwise cancel
         // can overtake the prompt between the flag check and send_request.
+        let end = self.shared.shutdown.child_token();
+        let _scope = end.clone().drop_guard();
         let pending = {
             let mut inner = self.shared.lock_inner();
             if inner.generation != generation || inner.connection.is_none() {
@@ -530,9 +550,18 @@ impl Supervisor {
             }
             slot.prompting = true;
             slot.memory_pending = false;
-            inner
-                .collectors
-                .insert(session_id.clone(), collector.clone());
+            if inner.collectors.contains_key(&session_id) {
+                inner.slot(&chat).prompting = false;
+                bail!("duplicate active ACP session");
+            }
+            inner.collectors.insert(
+                session_id.clone(),
+                ActivePrompt {
+                    text: collector.clone(),
+                    approval,
+                    end,
+                },
+            );
             connection.send_request(request)
         };
         let response = pending.block_task().await;
@@ -596,6 +625,9 @@ impl Supervisor {
                 .filter(|id| inner.collectors.contains_key(id))
         };
         if let (Some(connection), Some(session_id)) = (connection, session_id) {
+            if let Some(prompt) = inner.collectors.get(&session_id) {
+                prompt.end.cancel();
+            }
             connection
                 .send_notification(CancelNotification::new(session_id))
                 .map_err(|e| anyhow::anyhow!("session/cancel notification failed: {e}"))?;
@@ -640,7 +672,16 @@ impl ResidentWorker for Supervisor {
     }
 
     fn prompt(&self, chat: ChatKey, text: String) -> BoxFuture<'_, Result<TurnResult>> {
-        Box::pin(self.prompt_inner(chat, text))
+        Box::pin(self.prompt_inner(chat, text, None))
+    }
+
+    fn prompt_with_approval(
+        &self,
+        chat: ChatKey,
+        text: String,
+        approval: Option<super::Approval>,
+    ) -> BoxFuture<'_, Result<TurnResult>> {
+        Box::pin(self.prompt_inner(chat, text, approval))
     }
 
     fn new_session(&self, chat: ChatKey) -> BoxFuture<'_, Result<SessionId>> {
@@ -708,6 +749,7 @@ fn record_session_notification(shared: &Shared, notification: SessionNotificatio
 /// responds immediately.
 async fn handle_dispatch(
     shared: Weak<Shared>,
+    generation: u64,
     permission_mode: PermissionMode,
     dispatch: Dispatch,
 ) -> Result<(), SdkError> {
@@ -730,7 +772,67 @@ async fn handle_dispatch(
         }
         Dispatch::Request(message, responder) => {
             if message.method == "session/request_permission" {
+                let tool = match message.params["toolCall"]["kind"].as_str() {
+                    Some("read") => "read",
+                    Some("edit") => "edit",
+                    Some("delete") => "delete",
+                    Some("move") => "move",
+                    Some("search") => "search",
+                    Some("execute") => "execute",
+                    Some("think") => "think",
+                    Some("fetch") => "fetch",
+                    Some("switch_mode") => "switch_mode",
+                    _ => "other",
+                };
                 match serde_json::from_value::<RequestPermissionRequest>(message.params) {
+                    Ok(request) if permission_mode == PermissionMode::Ask => {
+                        let pending = shared.upgrade().and_then(|worker| {
+                            let inner = worker.lock_inner();
+                            if inner.generation != generation {
+                                return None;
+                            }
+                            let active = inner.collectors.get(&request.session_id)?;
+                            let option = request
+                                .options
+                                .iter()
+                                .find(|o| o.kind == PermissionOptionKind::AllowOnce)?;
+                            if request
+                                .options
+                                .iter()
+                                .filter(|o| o.option_id == option.option_id)
+                                .count()
+                                != 1
+                            {
+                                return None;
+                            }
+                            Some((
+                                active.approval.clone()?,
+                                active.end.clone(),
+                                option.option_id.clone(),
+                            ))
+                        });
+                        tokio::spawn(async move {
+                            let mut outcome = RequestPermissionOutcome::Cancelled;
+                            if let Some((ask, end, id)) = pending {
+                                let allowed = tokio::select! {
+                                    biased;
+                                    _=end.cancelled()=>false,
+                                    answer=ask(tool)=>answer,
+                                };
+                                if allowed && !end.is_cancelled() {
+                                    outcome = RequestPermissionOutcome::Selected(
+                                        SelectedPermissionOutcome::new(id),
+                                    );
+                                }
+                            }
+                            if let Ok(value) =
+                                serde_json::to_value(RequestPermissionResponse::new(outcome))
+                            {
+                                let _ = responder.respond(value);
+                            }
+                        });
+                        Ok(())
+                    }
                     Ok(request) => {
                         let response = permission_response(permission_mode, &request.options);
                         let value = serde_json::to_value(response)
@@ -776,7 +878,13 @@ async fn run_generation(shared: Arc<Shared>, generation: u64) -> Result<()> {
         .on_receive_dispatch(
             {
                 async move |dispatch: Dispatch, _connection| {
-                    handle_dispatch(dispatch_shared.clone(), permission_mode, dispatch).await
+                    handle_dispatch(
+                        dispatch_shared.clone(),
+                        generation,
+                        permission_mode,
+                        dispatch,
+                    )
+                    .await
                 }
             },
             agent_client_protocol::on_receive_dispatch!(),

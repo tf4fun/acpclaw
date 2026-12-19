@@ -41,7 +41,7 @@ pub trait Channel: Send + Sync {
         &self,
         _chat: ChatKey,
         _context: ReplyContext,
-        _path: std::path::PathBuf,
+        _path: crate::media::MediaPath,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { anyhow::bail!("channel does not support media") })
     }

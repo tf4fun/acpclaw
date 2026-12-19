@@ -8,7 +8,73 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LIMIT: usize = 25 * 1024 * 1024;
 
-pub fn extract(text: &str, home: &Path) -> (String, Vec<PathBuf>) {
+/// A media directive stays bound to its configured workspace until opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaPath {
+    root: PathBuf,
+    pub(crate) path: PathBuf,
+}
+
+impl MediaPath {
+    fn new(home: &Path, path: &str) -> Self {
+        Self {
+            root: home.to_owned(),
+            path: home.join(path),
+        }
+    }
+
+    // Pin each directory and the final file. Checking canonical paths before a
+    // separate open would leave a race with a concurrently running agent.
+    fn open(&self) -> Result<std::fs::File> {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Component;
+        let relative = self
+            .path
+            .strip_prefix(&self.root)
+            .context("media outside workspace")?;
+        let flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let directory = flags | OFlags::DIRECTORY;
+        let mut dir = openat(
+            CWD,
+            if self.root.is_absolute() { "/" } else { "." },
+            directory,
+            Mode::empty(),
+        )?;
+        for part in self.root.components() {
+            match part {
+                Component::RootDir | Component::CurDir => continue,
+                Component::Normal(name) => dir = openat(&dir, name, directory, Mode::empty())?,
+                _ => anyhow::bail!("invalid workspace"),
+            }
+        }
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            if part == Component::CurDir {
+                continue;
+            }
+            let Component::Normal(name) = part else {
+                anyhow::bail!("invalid media path")
+            };
+            if parts.peek().is_some() {
+                dir = openat(&dir, name, directory, Mode::empty())?;
+            } else {
+                let file = std::fs::File::from(openat(&dir, name, flags, Mode::empty())?);
+                let metadata = file.metadata()?;
+                ensure!(
+                    metadata.is_file() && metadata.nlink() == 1,
+                    "media must be a regular file with a single link"
+                );
+                ensure!(metadata.len() <= LIMIT as u64, "media too large");
+                return Ok(file);
+            }
+        }
+        anyhow::bail!("missing media filename")
+    }
+}
+
+pub fn extract(text: &str, home: &Path) -> (String, Vec<MediaPath>) {
     let mut paths = Vec::new();
     let mut lines = Vec::new();
     for line in text.lines() {
@@ -18,7 +84,7 @@ pub fn extract(text: &str, home: &Path) -> (String, Vec<PathBuf>) {
             .map(str::trim)
             .filter(|p| !p.is_empty())
         {
-            paths.push(home.join(path));
+            paths.push(MediaPath::new(home, path));
         } else {
             lines.push(line);
         }
@@ -119,7 +185,8 @@ pub(crate) enum MediaKind {
     File,
 }
 
-pub(crate) async fn read(path: &Path) -> Result<Upload> {
+pub(crate) async fn read(request: &MediaPath) -> Result<Upload> {
+    let path = &request.path;
     let name = path
         .file_name()
         .context("missing filename")?
@@ -136,10 +203,9 @@ pub(crate) async fn read(path: &Path) -> Result<Upload> {
         Some("silk" | "amr") => MediaKind::Voice,
         _ => MediaKind::File,
     };
-    let metadata = tokio::fs::metadata(path).await?;
-    ensure!(metadata.is_file(), "media must be a regular file");
-    ensure!(metadata.len() <= LIMIT as u64, "media too large");
-    let file = tokio::fs::File::open(path).await?;
+    let request = request.clone();
+    let file =
+        tokio::fs::File::from_std(tokio::task::spawn_blocking(move || request.open()).await??);
     let mut bytes = Vec::new();
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes).await?;
     ensure!(bytes.len() <= LIMIT, "media too large");
@@ -197,7 +263,10 @@ mod tests {
             extract("a MEDIA:x\r\nMEDIA:/tmp/a b.png\r\nb\n MEDIA:file\n", home),
             (
                 "a MEDIA:x\nb".into(),
-                vec!["/tmp/a b.png".into(), "/agent/file".into()]
+                vec![
+                    MediaPath::new(home, "/tmp/a b.png"),
+                    MediaPath::new(home, "file")
+                ]
             )
         );
         assert_eq!(extract("MEDIA:\n", home), ("MEDIA:\n".into(), vec![]));
@@ -207,15 +276,48 @@ mod tests {
         assert!(sanitize(&"图".repeat(200)).len() < 185);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outbound_media_stays_below_home() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("exports")).unwrap();
+        let outside = dir.path().join("secret");
+        std::fs::write(&outside, b"outside").unwrap();
+        let good = home.join("exports/ok.txt");
+        std::fs::write(&good, b"ok").unwrap();
+        symlink(&outside, home.join("link")).unwrap();
+        symlink(dir.path(), home.join("escape")).unwrap();
+        std::fs::hard_link(&outside, home.join("alias")).unwrap();
+        let file = |s: &str| extract(&format!("MEDIA:{s}"), &home).1.pop().unwrap();
+        for s in [
+            outside.to_str().unwrap(),
+            "../secret",
+            "link",
+            "escape/secret",
+            "alias",
+        ] {
+            assert!(read(&file(s)).await.is_err(), "unexpected upload: {s}");
+        }
+        for s in ["exports/ok.txt", good.to_str().unwrap()] {
+            assert_eq!(read(&file(s)).await.unwrap().bytes, b"ok");
+        }
+        let request = file("exports/ok.txt");
+        std::fs::remove_file(&good).unwrap();
+        symlink(&outside, &good).unwrap();
+        assert!(read(&request).await.is_err());
+    }
+
     #[tokio::test]
     async fn reject_large_and_non_regular_uploads() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read(dir.path()).await.is_err());
+        assert!(read(&MediaPath::new(dir.path(), ".")).await.is_err());
         let path = dir.path().join("big");
         std::fs::File::create(&path)
             .unwrap()
             .set_len(LIMIT as u64 + 1)
             .unwrap();
-        assert!(read(&path).await.is_err());
+        assert!(read(&MediaPath::new(dir.path(), "big")).await.is_err());
     }
 }

@@ -383,13 +383,25 @@ fn router_with(
     channels: Vec<Arc<dyn Channel>>,
     schedules: Vec<ScheduleConfig>,
 ) -> RouterHandle {
+    router_allowed(scenario, pool, channels, schedules, None)
+}
+
+fn router_allowed(
+    scenario: &Scenario,
+    pool: Arc<dyn WorkerPool>,
+    channels: Vec<Arc<dyn Channel>>,
+    schedules: Vec<ScheduleConfig>,
+    owners: Option<Vec<String>>,
+) -> RouterHandle {
+    let mut settings = Channels::default();
+    settings.qqbot.allow_from = owners;
     let config = Config {
         schedules,
         log_level: "info".to_string(),
         state_dir: scenario.state_dir.clone(),
         default_agent: Some(AGENT.to_string()),
         agents: vec![scenario.agent.clone()],
-        channels: Channels::default(),
+        channels: settings,
     };
     let router = router::build(Arc::new(config), pool, channels).unwrap();
     let (tx, rx) = mpsc::channel(128);
@@ -833,6 +845,167 @@ async fn router_stop_cancels_blocked_prompt_via_session_cancel() {
     finish_router(token, handle).await;
     pool.shutdown().await.unwrap();
     wait_pid_dead(pid).await;
+}
+
+#[tokio::test]
+async fn permission_ask_private_round_trip() {
+    let mut scenario = scenario_with(&[], None, PermissionMode::Ask);
+    scenario.agent.session_scope = SessionScope::Shared;
+    let (pool, _) = start_pool(&scenario).await;
+    let qq = CapturingChannel::new();
+    let (tx, token, handle) = router_allowed(
+        &scenario,
+        pool.clone(),
+        vec![qq.clone()],
+        vec![],
+        Some(vec!["peer-1".into(), "peer-2".into()]),
+    );
+    let mut old = String::new();
+    for (i, action, outcome) in [
+        (1, "deny", "cancelled"),
+        (2, "approve", "allow_once"),
+        (3, "stop", "cancelled"),
+    ] {
+        let id = format!("m{i}");
+        tx.send(inbound(&id, &format!("perm-{i}"))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while qq.texts().len() < i * 2 - 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let notice = qq.texts().pop().unwrap();
+        assert!(
+            notice.contains("execute") && !notice.contains("SECRET"),
+            "{notice}"
+        );
+        let code = notice
+            .split_once("/approve ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(code.len() >= 12 && code != old);
+        if i == 1 {
+            for n in 0..4 {
+                let mut wrong = inbound(&format!("wrong{n}"), &format!("/approve {code}"));
+                match n {
+                    0 => wrong.peer_id = "peer-2".into(),
+                    1 => wrong.chat.chat_type = ChatType::Group,
+                    2 => wrong.chat.chat_id = "other".into(),
+                    _ => wrong.text.push_str(" extra"),
+                }
+                tx.send(wrong).await.unwrap();
+            }
+        } else {
+            tx.send(inbound(&format!("replay{i}"), &format!("/approve {old}")))
+                .await
+                .unwrap();
+        }
+        old = code.into();
+        if action == "stop" {
+            tx.send(inbound("stop", "/stop")).await.unwrap();
+            tx.send(inbound("late", &format!("/approve {code}")))
+                .await
+                .unwrap();
+            wait_log_count(&scenario.log, "PERM-OUTCOME cancelled", 2).await;
+            assert_eq!(
+                read_log(&scenario.log)
+                    .matches("PERM-OUTCOME allow_once")
+                    .count(),
+                1
+            );
+            break;
+        }
+        tx.send(inbound(&format!("answer{i}"), &format!("/{action} {code}")))
+            .await
+            .unwrap();
+        wait_captured(&qq, &format!("perm:{outcome};echo:perm-{i}")).await;
+        let sent = qq.sent.lock().unwrap();
+        for seq in 1..=2 {
+            assert!(
+                matches!(&sent[(i-1)*2+seq-1].reply_context,ReplyContext::Qqbot{msg_id,msg_seq} if msg_id==&id && *msg_seq==seq as u32)
+            );
+        }
+    }
+    finish_router(token, handle).await;
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_ask_other_session_progresses() {
+    let scenario = scenario_with(&[], None, PermissionMode::Ask);
+    let (pool, _) = start_pool(&scenario).await;
+    let qq = CapturingChannel::new();
+    let (tx, token, handle) = router_allowed(
+        &scenario,
+        pool.clone(),
+        vec![qq.clone()],
+        vec![],
+        Some(vec!["peer-1".into()]),
+    );
+    tx.send(inbound("1", "perm-wait")).await.unwrap();
+    wait_captured(&qq, "/approve ").await;
+    let worker = worker_of(&pool);
+    assert_eq!(
+        completed(
+            prompt(&worker, &chat_key("other"), "parallel")
+                .await
+                .unwrap()
+        ),
+        "echo:parallel"
+    );
+    assert!(!qq.joined().contains("echo:perm-wait"));
+    let old = qq
+        .joined()
+        .split_once("/approve ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    tx.send(inbound("2", "/stop")).await.unwrap();
+    tx.send(inbound("3", &format!("/approve {old}")))
+        .await
+        .unwrap();
+    wait_log_contains(&scenario.log, "PERM-OUTCOME cancelled").await;
+    assert_eq!(
+        completed(
+            prompt(&worker, &chat_key("other"), "perm-direct")
+                .await
+                .unwrap()
+        ),
+        "perm:cancelled;echo:perm-direct"
+    );
+    finish_router(token, handle).await;
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_ask_fails_closed() {
+    for (owners, options, text) in [
+        (None, "allow_once", "perm-open"),
+        (Some(vec!["peer-1".into()]), "allow_always", "perm-always"),
+        (Some(vec!["peer-1".into()]), "allow_once", "perm-unknown"),
+    ] {
+        let scenario = scenario_with(
+            &[("MOCK_ACP_PERM_OPTIONS", options)],
+            None,
+            PermissionMode::Ask,
+        );
+        let (pool, _) = start_pool(&scenario).await;
+        let qq = CapturingChannel::new();
+        let (tx, token, handle) =
+            router_allowed(&scenario, pool.clone(), vec![qq.clone()], vec![], owners);
+        tx.send(inbound("1", text)).await.unwrap();
+        wait_captured(&qq, "perm:cancelled").await;
+        assert_eq!(qq.texts().len(), 1);
+        finish_router(token, handle).await;
+        pool.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

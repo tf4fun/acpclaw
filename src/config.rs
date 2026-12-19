@@ -662,6 +662,7 @@ pub enum PermissionMode {
     #[default]
     AutoApprove,
     DenyAll,
+    Ask,
 }
 
 #[derive(Clone, Deserialize)]
@@ -898,6 +899,15 @@ mod tests {
         let path = dir.join("acpclaw.toml");
         fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn permission_ask_is_opt_in() {
+        let agent: AgentConfig =
+            toml::from_str("name='a'\nhome_dir='.'\ncommand=['true']\npermission_mode='ask'")
+                .unwrap();
+        assert_eq!(agent.permission_mode, PermissionMode::Ask);
+        assert_eq!(PermissionMode::default(), PermissionMode::AutoApprove);
     }
 
     #[test]

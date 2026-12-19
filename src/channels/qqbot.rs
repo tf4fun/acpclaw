@@ -789,7 +789,7 @@ impl Channel for QqbotChannel {
         &self,
         chat: ChatKey,
         context: ReplyContext,
-        path: std::path::PathBuf,
+        path: crate::media::MediaPath,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let upload = media::read(&path).await?;

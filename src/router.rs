@@ -1,6 +1,9 @@
+mod approvals;
+mod outbox;
+
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -17,6 +20,11 @@ use crate::scheduler;
 use crate::types::{
     ChannelKind, ChatKey, InboundMessage, OutboundMessage, ReplyContext, SlashCommand, TurnKey,
 };
+
+mod queue;
+use queue::{QueueHandle, enqueue};
+mod recall;
+mod reminders;
 
 const DEDUP_TTL: Duration = Duration::from_secs(600);
 const DEDUP_CAPACITY: usize = 4096;
@@ -78,8 +86,30 @@ fn turn_key(config: &Config, agent: &str, chat: &ChatKey) -> TurnKey {
     }
 }
 
+const HELP: &str = "/help 查看命令
+/whoami 私聊查看自己的发送者 ID
+/status 查看运行状态和排队数
+/stop 停止当前请求，保留排队消息
+/new 排队开启新会话
+/model 查看当前和可用模型
+/model <id> 排队切换模型
+/jobs 查看定时任务和最近结果
+私聊专用：
+/queue 查看运行时长与我的待办
+/clear 清空我的排队任务，不停止当前任务
+/approve CODE 仅允许本次权限请求（ask）
+/deny CODE 拒绝本次权限请求（ask）
+/remind 10m 喝水
+/remind daily 08:00 吃早餐（北京时间）
+/reminders 查看提醒
+/cancel <id> 取消提醒
+/last 补领发送失败的回复
+/recall 关键词 搜索记忆和历史（单主人）";
+
 pub fn parse_command(text: &str) -> Option<SlashCommand> {
     match text.trim() {
+        "/help" => Some(SlashCommand::Help),
+        "/whoami" => Some(SlashCommand::Whoami),
         "/new" => Some(SlashCommand::New),
         "/stop" => Some(SlashCommand::Stop),
         "/status" => Some(SlashCommand::Status),
@@ -221,6 +251,7 @@ enum JobKind {
 
 #[derive(Clone)]
 struct Job {
+    peer_id: Option<String>,
     turn: TurnKey,
     chat: ChatKey,
     schedule: Option<Arc<scheduler::Status>>,
@@ -231,46 +262,17 @@ struct Job {
     channel: Arc<dyn Channel>,
 }
 
-struct QueueHandle {
-    tx: mpsc::Sender<Job>,
-    waiting: AtomicUsize,
-    active: AtomicBool,
-}
-
-impl QueueHandle {
-    fn snapshot(&self) -> (bool, usize) {
-        (
-            self.active.load(Ordering::SeqCst),
-            self.waiting.load(Ordering::SeqCst),
-        )
-    }
-}
-
-fn decrement_waiting(handle: &QueueHandle) {
-    let mut current = handle.waiting.load(Ordering::SeqCst);
-    while current > 0 {
-        match handle.waiting.compare_exchange_weak(
-            current,
-            current - 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => break,
-            Err(observed) => current = observed,
-        }
-    }
-}
-
 struct RouterShared {
+    approvals: Arc<approvals::Pending>,
     statuses: Vec<Arc<scheduler::Status>>,
     config: Arc<Config>,
     workers: Arc<dyn WorkerPool>,
     channels: HashMap<ChannelKind, Arc<dyn Channel>>,
-    queues: Mutex<HashMap<TurnKey, Arc<QueueHandle>>>,
+    queues: Mutex<HashMap<TurnKey, QueueHandle>>,
 }
 
 impl RouterShared {
-    fn lock_queues(&self) -> MutexGuard<'_, HashMap<TurnKey, Arc<QueueHandle>>> {
+    fn lock_queues(&self) -> MutexGuard<'_, HashMap<TurnKey, QueueHandle>> {
         self.queues.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -280,114 +282,11 @@ impl RouterShared {
             None => (false, 0),
         }
     }
-
-    fn mark_pickup(&self, key: &TurnKey) {
-        let queues = self.lock_queues();
-        if let Some(handle) = queues.get(key) {
-            decrement_waiting(handle);
-            handle.active.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn mark_finished(&self, key: &TurnKey) {
-        let mut queues = self.lock_queues();
-        let should_remove = match queues.get(key) {
-            Some(handle) => {
-                handle.active.store(false, Ordering::SeqCst);
-                handle.waiting.load(Ordering::SeqCst) == 0
-            }
-            None => false,
-        };
-        if should_remove {
-            // Dropping the last sender lets the queue task observe a closed
-            // channel and exit, releasing the empty queue. Enqueue holds
-            // this same lock while sending, so a concurrent producer either
-            // raises `waiting` first (queue kept) or creates a fresh queue.
-            queues.remove(key);
-        }
-    }
 }
 
 enum EnqueueOutcome {
     Queued,
     Busy,
-}
-
-fn enqueue(
-    shared: &Arc<RouterShared>,
-    joinset: &mut JoinSet<()>,
-    job: Job,
-    shutdown: &CancellationToken,
-) -> EnqueueOutcome {
-    enum Action {
-        Queued,
-        Busy,
-        Retry,
-    }
-    for _ in 0..2 {
-        let action = {
-            let mut queues = shared.lock_queues();
-            let handle = match queues.get(&job.turn) {
-                Some(handle) => Arc::clone(handle),
-                None => {
-                    let (tx, rx) = mpsc::channel(QUEUE_WAITING_CAPACITY + 1);
-                    let handle = Arc::new(QueueHandle {
-                        tx,
-                        waiting: AtomicUsize::new(0),
-                        active: AtomicBool::new(false),
-                    });
-                    queues.insert(job.turn.clone(), Arc::clone(&handle));
-                    joinset.spawn(queue_loop(
-                        Arc::clone(shared),
-                        job.turn.clone(),
-                        rx,
-                        shutdown.clone(),
-                    ));
-                    handle
-                }
-            };
-            if handle.tx.is_closed() {
-                let same = queues
-                    .get(&job.turn)
-                    .map(|current| Arc::ptr_eq(current, &handle))
-                    .unwrap_or(false);
-                if same {
-                    queues.remove(&job.turn);
-                }
-                Action::Retry
-            } else if handle.active.load(Ordering::SeqCst)
-                && handle.waiting.load(Ordering::SeqCst) >= QUEUE_WAITING_CAPACITY
-            {
-                Action::Busy
-            } else {
-                handle.waiting.fetch_add(1, Ordering::SeqCst);
-                match handle.tx.try_send(job.clone()) {
-                    Ok(()) => Action::Queued,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        decrement_waiting(&handle);
-                        Action::Busy
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        decrement_waiting(&handle);
-                        let same = queues
-                            .get(&job.turn)
-                            .map(|current| Arc::ptr_eq(current, &handle))
-                            .unwrap_or(false);
-                        if same {
-                            queues.remove(&job.turn);
-                        }
-                        Action::Retry
-                    }
-                }
-            }
-        };
-        match action {
-            Action::Queued => return EnqueueOutcome::Queued,
-            Action::Busy => return EnqueueOutcome::Busy,
-            Action::Retry => continue,
-        }
-    }
-    EnqueueOutcome::Busy
 }
 
 fn reply_base_for(message: &InboundMessage) -> ReplyContext {
@@ -423,12 +322,12 @@ async fn deliver(
     chat: &ChatKey,
     base: &ReplyContext,
     text: &str,
-    paths: Vec<std::path::PathBuf>,
+    paths: Vec<crate::media::MediaPath>,
     shutdown: &CancellationToken,
 ) -> bool {
     enum Part<'a> {
         Text(&'a str),
-        Media(std::path::PathBuf),
+        Media(crate::media::MediaPath),
     }
     let text = channel.format_text(text);
     let parts = chunks(&text, channel.max_chars())
@@ -444,9 +343,9 @@ async fn deliver(
             ReplyContext::Weixin { context_token } => ReplyContext::Weixin {
                 context_token: context_token.clone(),
             },
-            ReplyContext::Qqbot { msg_id, .. } => ReplyContext::Qqbot {
+            ReplyContext::Qqbot { msg_id, msg_seq } => ReplyContext::Qqbot {
                 msg_id: msg_id.clone(),
-                msg_seq: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                msg_seq: msg_seq.saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
             },
         };
         let send = match part {
@@ -500,7 +399,7 @@ async fn execute_job(
 ) -> &'static str {
     let channel = Arc::clone(&job.channel);
     let chat = job.chat.clone();
-    let base = job.reply_base.clone();
+    let mut base = job.reply_base.clone();
     let Some(worker) = shared.workers.worker(&job.turn.agent) else {
         deliver_text(
             &channel,
@@ -549,9 +448,11 @@ async fn execute_job(
             }
             // Start typing first, but a slow IM endpoint must not delay
             // registering the prompt for /stop.
+            let sequence = Arc::new(AtomicUsize::new(0));
+            let approval = approvals::callback(shared, &job, sequence.clone(), shutdown);
             let turn = async {
                 tokio::join!(biased; typing(&job,true), async {
-                    worker.prompt(job.chat.clone(), prompt).await
+                    worker.prompt_with_approval(job.chat.clone(), prompt,approval).await
                 })
                 .1
             };
@@ -561,13 +462,27 @@ async fn execute_job(
                 result = turn => Some(result),
             };
             typing(&job, false).await;
+            if let ReplyContext::Qqbot { msg_seq, .. } = &mut base {
+                *msg_seq += sequence.load(Ordering::SeqCst) as u32;
+            }
             let Some(result) = result else {
                 return "cancelled";
             };
             match result {
-                Ok(TurnResult::Completed(text)) => {
-                    let (text, paths) = crate::media::extract(&text, &agent.home_dir);
+                Ok(TurnResult::Completed(reply)) => {
+                    let (text, paths) = crate::media::extract(&reply, &agent.home_dir);
                     if !deliver(&channel, &chat, &base, &text, paths, shutdown).await {
+                        if let Some(peer) = job.peer_id {
+                            outbox::record(
+                                &shared.config.state_dir,
+                                job.turn.agent,
+                                chat,
+                                peer,
+                                &text,
+                                &reply,
+                            )
+                            .await;
+                        }
                         return "delivery failed";
                     }
                 }
@@ -620,29 +535,6 @@ async fn execute_job(
         }
     }
     "ok"
-}
-
-async fn queue_loop(
-    shared: Arc<RouterShared>,
-    key: TurnKey,
-    mut rx: mpsc::Receiver<Job>,
-    shutdown: CancellationToken,
-) {
-    while !shutdown.is_cancelled() {
-        let Some(job) = rx.recv().await else {
-            break;
-        };
-        shared.mark_pickup(&key);
-        let status = job.schedule.clone();
-        let outcome = execute_job(&shared, job, &shutdown).await;
-        if let Some(status) = status {
-            status.finish(outcome);
-        }
-        shared.mark_finished(&key);
-        if shutdown.is_cancelled() {
-            break;
-        }
-    }
 }
 
 fn channel_allows(config: &Config, kind: ChannelKind, peer_id: &str) -> bool {
@@ -746,6 +638,7 @@ fn enqueue_schedule(
         return;
     };
     let job = Job {
+        peer_id: None,
         turn: turn_key(&shared.config, &schedule.agent, &schedule.deliver),
         chat: schedule.deliver.clone(),
         schedule: Some(status.clone()),
@@ -763,6 +656,7 @@ fn enqueue_schedule(
 
 async fn handle_message(
     shared: &Arc<RouterShared>,
+    reminders: &mpsc::Sender<reminders::Request>,
     joinset: &mut JoinSet<()>,
     dedup: &mut DedupCache,
     shutdown: &CancellationToken,
@@ -796,6 +690,9 @@ async fn handle_message(
         return;
     }
 
+    if approvals::handle(shared, &message) {
+        return;
+    }
     let turn = match route(&shared.config, &message) {
         Ok(Some(turn)) => turn,
         Ok(None) => {
@@ -817,9 +714,74 @@ async fn handle_message(
     } else {
         None
     };
+    if let Some(request) = recall::request(&shared.config, &message) {
+        match request.and_then(|query| recall::start(&shared.config, &turn.agent, query)) {
+            Err(text) => {
+                deliver_text(&channel, &message.chat, &base, text, shutdown).await;
+            }
+            Ok(scan) => {
+                let shutdown = shutdown.clone();
+                let chat = message.chat;
+                joinset.spawn(async move {
+                    let reply = tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        result = scan => result.unwrap_or_else(|_| "本地检索失败。".into()),
+                    };
+                    deliver_text(&channel, &chat, &base, &reply, &shutdown).await;
+                });
+            }
+        }
+        return;
+    }
+    if message.attachments.is_empty() && reminders::matches(&message.text) {
+        let request = reminders::Request {
+            message,
+            agent: turn.agent,
+        };
+        if let Err(err) = reminders.try_send(request) {
+            let request = err.into_inner();
+            deliver_text(
+                &channel,
+                &request.message.chat,
+                &base,
+                "提醒暂不可用，请稍后再试。",
+                shutdown,
+            )
+            .await;
+        }
+        return;
+    }
+    if outbox::handle(
+        &shared.config.state_dir,
+        &turn.agent,
+        &message,
+        &channel,
+        &base,
+        shutdown,
+    )
+    .await
+    {
+        return;
+    }
+    if let Some(text) = queue::command(shared, &turn, &message) {
+        deliver_text(&channel, &message.chat, &base, &text, shutdown).await;
+        return;
+    }
     let kind = match command {
-        // `/stop` and `/status` bypass the FIFO so they stay responsive
-        // while a turn for this chat is in flight.
+        // Local commands bypass the FIFO while a turn is in flight.
+        Some(SlashCommand::Help) => {
+            deliver_text(&channel, &message.chat, &base, HELP, shutdown).await;
+            return;
+        }
+        Some(SlashCommand::Whoami) => {
+            // Shared sessions use a synthetic group key, never the sender's identity.
+            let text = match message.chat.chat_type {
+                crate::types::ChatType::Dm => message.peer_id.as_str(),
+                crate::types::ChatType::Group => "请私聊发送 /whoami 查看自己的 ID。",
+            };
+            deliver_text(&channel, &message.chat, &base, text, shutdown).await;
+            return;
+        }
         Some(SlashCommand::Stop) => {
             handle_stop(shared, &channel, &turn, &message.chat, &base, shutdown).await;
             return;
@@ -851,6 +813,7 @@ async fn handle_message(
         None => JobKind::Prompt(message.text, message.attachments),
     };
     let job = Job {
+        peer_id: Some(message.peer_id),
         turn: turn.clone(),
         chat: message.chat.clone(),
         schedule: None,
@@ -889,6 +852,12 @@ impl Router for RouterImpl {
             // closes, so joining queue tasks below cannot hang on a prompt
             // that is still blocked.
             let internal_shutdown = shutdown.child_token();
+            let (reminders, requests) = mpsc::channel(32);
+            joinset.spawn(reminders::run(
+                shared.clone(),
+                requests,
+                internal_shutdown.clone(),
+            ));
             let mut due = scheduler::start(
                 &shared.config,
                 &shared.statuses,
@@ -911,6 +880,7 @@ impl Router for RouterImpl {
                         };
                         handle_message(
                             &shared,
+                            &reminders,
                             &mut joinset,
                             &mut dedup,
                             &internal_shutdown,
@@ -924,7 +894,7 @@ impl Router for RouterImpl {
 
             // Stop accepting new jobs, then join every per-key queue task.
             // Active prompts observe the shutdown token through their
-            // `select!`, and idle queue tasks observe their closed channel.
+            // `select!`; clearing the map discards all waiting jobs.
             {
                 let mut queues = shared.lock_queues();
                 queues.clear();
@@ -956,6 +926,7 @@ pub fn build(
     }
     Ok(Box::new(RouterImpl {
         shared: Arc::new(RouterShared {
+            approvals: Arc::default(),
             statuses: config.schedules.iter().map(|_| Arc::default()).collect(),
             config,
             workers,
@@ -975,7 +946,105 @@ mod tests {
     use anyhow::anyhow;
     use std::collections::HashSet;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
+
+    // ---- local recall -----------------------------------------------------
+
+    #[tokio::test]
+    async fn recall_fails_closed_and_never_queues_bad_arguments() {
+        let kind = ChannelKind::Weixin;
+        let home = tempfile::tempdir().unwrap();
+        for (owners, second) in [
+            (None, false),
+            (Some(vec!["me".into(), "other".into()]), false),
+            (Some(vec!["me".into()]), true),
+            (Some(vec!["me".into()]), false),
+        ] {
+            let mut config = router_config();
+            config.agents[0].home_dir = home.path().into();
+            config.channels.weixin.enabled = true;
+            config.channels.qqbot.enabled = second;
+            let single = !second && owners.as_ref().is_some_and(|ids| ids.len() == 1);
+            config.channels.weixin.allow_from = owners;
+            let channel = FakeChannel::new(kind, 2000);
+            let worker = FakeWorker::new(false);
+            let (tx, token, handle) =
+                spawn_router(config, pool_with(&worker), vec![channel.clone()]);
+            let long = format!("/recall {}", "长".repeat(65));
+            let third = if single {
+                long.as_str()
+            } else {
+                "/recall secret"
+            };
+            for (id, text) in [
+                ("1", "/recall"),
+                ("2", "/recall a\nb"),
+                ("3", third),
+                ("4", "/status"),
+            ] {
+                tx.send(dm(kind, "me", id, text)).await.unwrap();
+            }
+            wait_until(|| channel.any_text_containing("waiting:")).await;
+            let replies = channel.texts();
+            assert_eq!(replies.len(), 4);
+            for reply in &replies[..3] {
+                assert!(reply.contains(if single { "用法" } else { "单主人" }));
+            }
+            assert!(worker.started_texts().is_empty());
+            finish_router(token, handle).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn recall_shared_busy_uses_routed_home_and_original_sender() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for (dir, value) in [(&home, "本人的计划"), (&other, "其他人的计划")] {
+            std::fs::create_dir(dir.path().join("memory")).unwrap();
+            std::fs::write(dir.path().join("memory/index.md"), value).unwrap();
+        }
+        let mut config = router_config();
+        config.agents[0].home_dir = home.path().into();
+        config.agents[0].session_scope = crate::config::SessionScope::Shared;
+        config.agents[0].routes.push(make_route(None, Some("me")));
+        let mut fallback = agent("fallback", vec![]);
+        fallback.home_dir = other.path().into();
+        config.agents.insert(0, fallback);
+        config.default_agent = Some("fallback".into());
+        config.channels.weixin.enabled = true;
+        config.channels.weixin.allow_from = Some(vec!["me".into()]);
+        let kind = ChannelKind::Weixin;
+        let worker = FakeWorker::new(false);
+        let channel = FakeChannel::new(kind, 2000);
+        let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![channel.clone()]);
+        tx.send(dm(kind, "me", "0", "block")).await.unwrap();
+        wait_until(|| worker.started_texts() == ["block"]).await;
+        let query = "/recall 计划";
+        for msg in [
+            inbound(kind, ChatType::Group, "group", "me", "1", query),
+            dm(kind, "other", "2", query),
+            dm(kind, "me", "2", query),
+            dm(kind, "me", "2", query),
+            dm(kind, "me", "3", "/status"),
+        ] {
+            tx.send(msg).await.unwrap();
+        }
+        wait_until(|| channel.any_text_containing("waiting:")).await;
+        assert!(channel.any_text_containing("waiting: 0"));
+        wait_until(|| channel.texts().len() >= 3).await;
+        assert_eq!(channel.texts().len(), 3);
+        assert_eq!(channel.texts_for_chat("group"), ["请私聊使用 /recall。"]);
+        assert!(
+            channel
+                .texts_for_chat("me")
+                .iter()
+                .any(|s| s.contains("本人的计划"))
+        );
+        assert!(!channel.any_text_containing("其他人"));
+        worker.gate.notify_one();
+        finish_router(token, handle).await;
+    }
 
     // ---- pure helpers -----------------------------------------------------
 
@@ -1405,6 +1474,7 @@ mod tests {
         max: NonZeroUsize,
         sent: Mutex<Vec<OutboundMessage>>,
         attempts: AtomicUsize,
+        fail_at: AtomicUsize,
         fail_remaining: Mutex<usize>,
     }
 
@@ -1417,6 +1487,7 @@ mod tests {
                 max: NonZeroUsize::new(max).unwrap(),
                 sent: Mutex::new(Vec::new()),
                 attempts: AtomicUsize::new(0),
+                fail_at: AtomicUsize::new(0),
                 fail_remaining: Mutex::new(0),
             })
         }
@@ -1458,9 +1529,9 @@ mod tests {
             &self,
             _: ChatKey,
             context: ReplyContext,
-            path: PathBuf,
+            path: crate::media::MediaPath,
         ) -> BoxFuture<'_, Result<()>> {
-            self.media.lock().unwrap().push((path, context));
+            self.media.lock().unwrap().push((path.path, context));
             Box::pin(async { Ok(()) })
         }
         fn send_typing<'a>(
@@ -1492,7 +1563,10 @@ mod tests {
 
         fn send_chunk(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
-                self.attempts.fetch_add(1, Ordering::SeqCst);
+                let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if attempt == self.fail_at.load(Ordering::SeqCst) {
+                    return Err(anyhow!("chunk failed"));
+                }
                 {
                     let mut remaining = self.fail_remaining.lock().unwrap();
                     if *remaining > 0 {
@@ -1504,6 +1578,31 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permission_ask_timeout_and_failed_delivery() {
+        let channel = FakeChannel::new(ChannelKind::Weixin, 4000);
+        let pending = Arc::new(approvals::Pending::default());
+        let request = approvals::Request {
+            pending: pending.clone(),
+            channel: channel.clone(),
+            chat: chat(ChannelKind::Weixin, ChatType::Dm, "original"),
+            peer: "alice".into(),
+            base: ReplyContext::Weixin {
+                context_token: None,
+            },
+            sequence: Arc::default(),
+            shutdown: CancellationToken::new(),
+        };
+        channel.set_fail_remaining(1);
+        let start = tokio::time::Instant::now();
+        assert!(!request.ask("read").await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(!request.ask("read").await);
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        assert!(pending.lock().unwrap().is_empty());
+        assert_eq!(channel.texts().len(), 1);
     }
 
     fn router_config() -> Config {
@@ -1524,7 +1623,7 @@ mod tests {
     }
 
     fn spawn_router(
-        config: Config,
+        mut config: Config,
         workers: HashMap<String, Arc<dyn ResidentWorker>>,
         channels: Vec<Arc<FakeChannel>>,
     ) -> (
@@ -1537,10 +1636,20 @@ mod tests {
             .into_iter()
             .map(|channel| channel as Arc<dyn Channel>)
             .collect();
+        // Router startup now restores reminders even before the first command.
+        let scratch = (config.state_dir == std::path::Path::new("state"))
+            .then(|| tempfile::tempdir().unwrap());
+        if let Some(dir) = &scratch {
+            config.state_dir = dir.path().into();
+        }
         let router = build(Arc::new(config), pool, chans).unwrap();
         let (tx, rx) = mpsc::channel(128);
         let token = CancellationToken::new();
-        let handle = tokio::spawn(router.run(rx, token.clone()));
+        let run = router.run(rx, token.clone());
+        let handle = tokio::spawn(async move {
+            let _scratch = scratch;
+            run.await
+        });
         (tx, token, handle)
     }
 
@@ -1569,6 +1678,307 @@ mod tests {
     }
 
     // ---- async router behaviour -------------------------------------------
+
+    #[tokio::test]
+    async fn reminders_private_local_while_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = ChannelKind::Weixin;
+        let channel = FakeChannel::new(kind, 2000);
+        let worker = FakeWorker::new(false);
+        let mut cfg = router_config();
+        cfg.state_dir = dir.path().into();
+        cfg.agents[0].session_scope = crate::config::SessionScope::Shared;
+        cfg.channels.weixin.allow_from = Some(vec!["alice".into(), "bob".into()]);
+        let (tx, stop, task) = spawn_router(cfg, pool_with(&worker), vec![channel.clone()]);
+        tx.send(dm(kind, "alice", "0", "block")).await.unwrap();
+        wait_until(|| worker.started_texts() == ["block"]).await;
+        for msg in [
+            dm(kind, "eve", "1", "/remind 10m bad"),
+            dm(kind, "alice", "1", "/remind 10m secret"),
+            dm(kind, "alice", "1", "/remind 10m secret"),
+            inbound(kind, ChatType::Group, "group", "alice", "2", "/reminders"),
+            inbound(kind, ChatType::Dm, "alice", "bob", "3", "/cancel 1"),
+            inbound(kind, ChatType::Dm, "alice", "bob", "4", "/reminders"),
+            inbound(kind, ChatType::Dm, "else", "alice", "5", "/reminders"),
+            dm(kind, "alice", "6", "/reminders"),
+            dm(kind, "alice", "7", "/remind 1m MEDIA:/tmp/a"),
+            dm(kind, "alice", "8", "/cancel 1"),
+            dm(kind, "alice", "9", "/reminders"),
+        ] {
+            tx.send(msg).await.unwrap();
+        }
+        wait_until(|| channel.texts().len() >= 9).await;
+        let replies = channel.texts_for_chat("alice");
+        assert_eq!(replies.len(), 7);
+        assert!(replies[0].contains("#1"));
+        assert!(replies[1].contains("未找到"));
+        assert!(replies[2].contains("暂无"));
+        assert!(replies[3].contains("secret"));
+        assert!(replies[4].contains("用法"));
+        assert!(replies[5].contains("已取消"));
+        assert!(replies[6].contains("暂无"));
+        assert!(channel.texts_for_chat("group")[0].contains("私聊"));
+        assert!(channel.texts_for_chat("else")[0].contains("暂无"));
+        assert!(!channel.any_text_containing("MEDIA:"));
+        assert_eq!(worker.started_texts(), ["block"]);
+        finish_router(stop, task).await;
+    }
+
+    #[tokio::test]
+    async fn reminders_recover_claim_and_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reminders.json");
+        let kind = ChannelKind::Qqbot;
+        let config = || {
+            let mut cfg = router_config();
+            cfg.state_dir = dir.path().into();
+            cfg.agents[0].session_scope = crate::config::SessionScope::Shared;
+            cfg
+        };
+        let channel = FakeChannel::new(kind, 2000);
+        let (tx, stop, task) = spawn_router(config(), HashMap::new(), vec![channel.clone()]);
+        for (id, peer, text) in [
+            ("1", "user", "/remind 1h once"),
+            ("2", "user", "/remind daily 08:00 daily"),
+            ("3", "blocked", "/remind 1h denied"),
+            ("4", "changed", "/remind 1h rerouted"),
+        ] {
+            tx.send(inbound(kind, ChatType::Dm, "dest", peer, id, text))
+                .await
+                .unwrap();
+        }
+        wait_until(|| channel.texts().len() == 4).await;
+        finish_router(stop, task).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let load =
+            || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+        let mut snapshot = load();
+        for item in snapshot["items"].as_array_mut().unwrap() {
+            item["due"] = 86400.into();
+        }
+        std::fs::write(&path, snapshot.to_string()).unwrap();
+        for round in 0..2 {
+            let mut cfg = config();
+            cfg.channels.qqbot.allow_from = Some(vec!["user".into(), "changed".into()]);
+            cfg.agents.push(agent(
+                "a2",
+                vec![crate::config::Route {
+                    channel: kind,
+                    chat_id: None,
+                    peer_id: Some("changed".into()),
+                }],
+            ));
+            let channel = FakeChannel::new(kind, 2000);
+            channel.set_fail_remaining(usize::from(round == 0));
+            let (tx, stop, task) = spawn_router(cfg, HashMap::new(), vec![channel.clone()]);
+            if round == 0 {
+                wait_until(|| channel.any_text_containing("daily")).await;
+                let sent = channel.sent.lock().unwrap();
+                assert_eq!(sent[0].chat.chat_id, "dest");
+                assert!(matches!(sent[0].reply_context, ReplyContext::Proactive));
+            }
+            tx.send(inbound(
+                kind,
+                ChatType::Dm,
+                "dest",
+                "user",
+                "5",
+                "/reminders",
+            ))
+            .await
+            .unwrap();
+            wait_until(|| channel.any_text_containing("失败")).await;
+            finish_router(stop, task).await;
+            assert_eq!(
+                channel.attempts.load(Ordering::SeqCst),
+                if round == 0 { 3 } else { 1 }
+            );
+            assert!(!channel.any_text_containing("denied"));
+            assert!(!channel.any_text_containing("rerouted"));
+            let due = load()["items"][1]["due"].as_u64().unwrap();
+            assert_eq!(due % 86400, 0);
+            assert!(due > std::time::UNIX_EPOCH.elapsed().unwrap().as_secs());
+        }
+    }
+
+    #[tokio::test]
+    async fn reminders_limits_and_successful_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = router_config();
+        cfg.state_dir = dir.path().into();
+        let channel = FakeChannel::new(ChannelKind::Weixin, 2000);
+        let (tx, stop, task) = spawn_router(cfg, HashMap::new(), vec![channel.clone()]);
+        for i in 0..=16 {
+            let text = if i == 15 {
+                "/remind 1s ping"
+            } else {
+                "/remind 1d later"
+            };
+            tx.send(dm(channel.kind(), "u", &i.to_string(), text))
+                .await
+                .unwrap();
+        }
+        wait_until(|| channel.any_text_containing("上限")).await;
+        wait_until(|| channel.any_text_containing("提醒 #16：ping")).await;
+        tx.send(dm(channel.kind(), "u", "list", "/reminders"))
+            .await
+            .unwrap();
+        wait_until(|| channel.texts().len() >= 19).await;
+        assert!(!channel.texts().last().unwrap().contains("ping"));
+        finish_router(stop, task).await;
+    }
+
+    #[tokio::test]
+    async fn reminders_restart_replay_and_damaged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reminders.json");
+        for round in 0..2 {
+            let mut cfg = router_config();
+            cfg.state_dir = dir.path().into();
+            let channel = FakeChannel::new(ChannelKind::Weixin, 2000);
+            let (tx, stop, task) = spawn_router(cfg, HashMap::new(), vec![channel.clone()]);
+            tx.send(dm(channel.kind(), "u", "same", "/remind 10m test"))
+                .await
+                .unwrap();
+            wait_until(|| channel.any_text_containing("#1")).await;
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["items"].as_array().unwrap().len(), 1);
+            if round == 1 {
+                std::fs::write(&path, "broken").unwrap();
+                tx.send(dm(channel.kind(), "u", "cancel", "/cancel 1"))
+                    .await
+                    .unwrap();
+                wait_until(|| channel.any_text_containing("不可用")).await;
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+            }
+            finish_router(stop, task).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reminders_corrupt_snapshot_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = router_config();
+        cfg.state_dir = dir.path().into();
+        let path = dir.path().join("reminders.json");
+        std::fs::write(&path, "{broken").unwrap();
+        let channel = FakeChannel::new(ChannelKind::Weixin, 2000);
+        let (tx, stop, task) = spawn_router(cfg, HashMap::new(), vec![channel.clone()]);
+        tx.send(dm(channel.kind(), "u", "1", "/remind 1h hi"))
+            .await
+            .unwrap();
+        wait_until(|| channel.any_text_containing("不可用")).await;
+        finish_router(stop, task).await;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
+    }
+
+    #[tokio::test]
+    async fn help_is_local_while_busy_and_respects_admission() {
+        let kind = ChannelKind::Weixin;
+        let worker = FakeWorker::new(false);
+        let channel = FakeChannel::new(kind, 2000);
+        let mut config = router_config();
+        config.channels.weixin.allow_from = Some(vec!["owner".into()]);
+        let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![channel.clone()]);
+        tx.send(dm(kind, "owner", "1", "block")).await.unwrap();
+        wait_until(|| worker.started_texts() == ["block"]).await;
+        for (peer, id, text) in [
+            ("stranger", "2", "/help"),
+            ("owner", "2", " /help\n"),
+            ("owner", "2", "/help"),
+            ("owner", "3", "/status"),
+        ] {
+            tx.send(dm(kind, peer, id, text)).await.unwrap();
+        }
+        wait_until(|| channel.any_text_containing("waiting:")).await;
+        let replies = channel.texts();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(channel.texts_for_chat("owner"), replies);
+        for cmd in [
+            "/help",
+            "/whoami",
+            "/status",
+            "/stop",
+            "/new",
+            "/jobs",
+            "/model",
+            "/model <id>",
+            "/queue",
+            "/clear",
+            "/approve CODE",
+            "/deny CODE",
+        ] {
+            assert!(replies[0].lines().any(|line| line.starts_with(cmd)));
+        }
+        assert!(replies[1].contains("waiting: 0"));
+        assert_eq!(parse_command("/help me"), None);
+        worker.gate.notify_one();
+        finish_router(token, handle).await;
+    }
+
+    #[tokio::test]
+    async fn whoami_uses_only_the_admitted_dm_sender_even_when_shared_and_busy() {
+        let wx = FakeChannel::new(ChannelKind::Weixin, 2000);
+        let qq = FakeChannel::new(ChannelKind::Qqbot, 4000);
+        let worker = FakeWorker::new(false);
+        let mut config = router_config();
+        config.agents[0].session_scope = crate::config::SessionScope::Shared;
+        config.channels.weixin.allow_from = Some(vec!["me@im.wechat".into()]);
+        config.channels.qqbot.allow_from = Some(vec!["user".into(), "member".into()]);
+        let (tx, token, handle) =
+            spawn_router(config, pool_with(&worker), vec![wx.clone(), qq.clone()]);
+        tx.send(dm(wx.kind(), "me@im.wechat", "1", "block"))
+            .await
+            .unwrap();
+        wait_until(|| worker.started_texts() == ["block"]).await;
+
+        let mut request = dm(wx.kind(), "me@im.wechat", "2", " /whoami\t");
+        request.reply_context = Some(ReplyContext::Weixin {
+            context_token: Some("private-token".into()),
+        });
+        for message in [
+            request,
+            dm(qq.kind(), "stranger", "3", "/whoami"),
+            inbound(
+                qq.kind(),
+                ChatType::Dm,
+                "destination",
+                "user",
+                "3",
+                "/whoami",
+            ),
+            inbound(
+                qq.kind(),
+                ChatType::Group,
+                "group",
+                "member",
+                "4",
+                "/whoami",
+            ),
+            dm(wx.kind(), "me@im.wechat", "5", "/status"),
+        ] {
+            tx.send(message).await.unwrap();
+        }
+        wait_until(|| wx.any_text_containing("waiting:")).await;
+        assert_eq!(wx.texts().len(), 2);
+        assert_eq!(wx.texts_for_chat("me@im.wechat")[0], "me@im.wechat");
+        assert_eq!(qq.texts().len(), 2);
+        assert_eq!(qq.texts_for_chat("destination"), ["user"]);
+        assert_eq!(
+            qq.texts_for_chat("group"),
+            ["请私聊发送 /whoami 查看自己的 ID。"]
+        );
+        assert!(wx.any_text_containing("waiting: 0"));
+        assert_eq!(worker.started_texts(), ["block"]);
+        assert_eq!(parse_command("/whoami other"), None);
+        worker.gate.notify_one();
+        finish_router(token, handle).await;
+    }
 
     #[tokio::test]
     async fn attachment_only_prompt_and_native_reply() {
@@ -2074,15 +2484,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outbox_partial_delivery_replays_full_text_with_new_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = router_config();
+        config.state_dir = dir.path().into();
+        let kind = ChannelKind::Qqbot;
+        let worker = FakeWorker::new(false);
+        let channel = FakeChannel::new(kind, 8);
+        channel.fail_at.store(2, Ordering::SeqCst);
+        let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![channel.clone()]);
+        tx.send(dm(kind, "owner", "1", "long-text")).await.unwrap();
+        tx.send(dm(kind, "owner", "2", "ok")).await.unwrap();
+        wait_until(|| channel.any_text_containing("echo:ok")).await;
+        tx.send(dm(kind, "owner", "3", "/last")).await.unwrap();
+        tx.send(dm(kind, "owner", "4", "/help")).await.unwrap();
+        wait_until(|| channel.any_text_containing("/help")).await;
+        finish_router(token, handle).await;
+        let sent = channel.sent.lock().unwrap();
+        assert_eq!(sent[0].text, "12345678");
+        let text: String = sent
+            .iter()
+            .filter(|m| {
+                matches!(&m.reply_context,
+            ReplyContext::Qqbot { msg_id, .. } if msg_id == "3")
+            })
+            .map(|m| m.text.as_str())
+            .collect();
+        assert!(
+            text.contains("重复") && text.contains("1234567890ABCDEF"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbox_last_after_restart_is_local_scoped_and_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || {
+            let mut cfg = router_config();
+            cfg.state_dir = dir.path().into();
+            cfg.agents[0].session_scope = crate::config::SessionScope::Shared;
+            cfg.channels.weixin.allow_from = Some(vec!["owner".into(), "other".into()]);
+            cfg
+        };
+        let kind = ChannelKind::Weixin;
+        let worker = FakeWorker::new(false);
+        let channel = FakeChannel::new(kind, 500);
+        channel.set_fail_remaining(1);
+        let (tx, token, handle) = spawn_router(config(), pool_with(&worker), vec![channel.clone()]);
+        tx.send(dm(kind, "owner", "1", "answer\nMEDIA:/private/file"))
+            .await
+            .unwrap();
+        tx.send(dm(kind, "owner", "2", "next")).await.unwrap();
+        wait_until(|| channel.any_text_containing("echo:next")).await;
+        finish_router(token, handle).await;
+
+        let channel = FakeChannel::new(kind, 500);
+        let (tx, token, handle) = spawn_router(config(), pool_with(&worker), vec![channel.clone()]);
+        tx.send(dm(kind, "owner", "3", "block")).await.unwrap();
+        wait_until(|| worker.started_texts().len() == 3).await;
+        for message in [
+            dm(kind, "denied", "4", "/last"),
+            inbound(kind, ChatType::Group, "owner", "owner", "4", "/last"),
+            inbound(kind, ChatType::Dm, "owner", "other", "5", "/last"),
+            inbound(kind, ChatType::Dm, "other", "owner", "6", "/last"),
+            dm(kind, "owner", "7", "/last x"),
+            dm(kind, "owner", "7", "/last"),
+            dm(kind, "owner", "8", "/status"),
+        ] {
+            tx.send(message).await.unwrap();
+        }
+        wait_until(|| channel.any_text_containing("waiting:")).await;
+        let replies = channel.texts();
+        assert_eq!(replies.len(), 5);
+        assert!(replies[0].contains("私聊"));
+        assert!(replies[3].contains("/last"));
+        assert!(replies[4].contains("waiting: 0"));
+        assert!(!channel.any_text_containing("answer"));
+        channel.set_fail_remaining(1);
+        for id in ["9", "10", "11"] {
+            tx.send(dm(kind, "owner", id, " /last\n")).await.unwrap();
+        }
+        wait_until(|| channel.texts().len() == 7).await;
+        let replies = channel.texts();
+        assert!(replies[5].contains("echo:answer") && replies[5].contains("附件"));
+        assert!(!replies[6].contains("answer"));
+        assert!(channel.media.lock().unwrap().is_empty());
+        assert_eq!(worker.started_texts().len(), 3);
+        finish_router(token, handle).await;
+    }
+
+    #[tokio::test]
+    async fn outbox_records_failed_dm_without_media_or_reply_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = router_config();
+        config.state_dir = dir.path().into();
+        config.agents[0].session_scope = crate::config::SessionScope::Shared;
+        let kind = ChannelKind::Weixin;
+        let worker = FakeWorker::new(false);
+        let channel = FakeChannel::new(kind, 100);
+        channel.set_fail_remaining(1);
+        let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![channel.clone()]);
+        let mut msg = inbound(
+            kind,
+            ChatType::Dm,
+            "original",
+            "owner",
+            "1",
+            "answer\n见 /private/file\nMEDIA:/private/file",
+        );
+        msg.reply_context = Some(ReplyContext::Weixin {
+            context_token: Some("secret".into()),
+        });
+        tx.send(msg).await.unwrap();
+        tx.send(dm(kind, "owner", "2", "next")).await.unwrap();
+        wait_until(|| channel.any_text_containing("echo:next")).await;
+        finish_router(token, handle).await;
+        let path = dir.path().join("outbox.json");
+        let data = std::fs::read_to_string(&path).unwrap();
+        for expected in ["original", "owner", "echo:answer"] {
+            assert!(data.contains(expected));
+        }
+        for excluded in ["secret", "/private", "MEDIA:", "echo:next"] {
+            assert!(!data.contains(excluded));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
     async fn delivery_failure_stops_chunks_and_advances_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = router_config();
+        config.state_dir = dir.path().into();
         let worker = FakeWorker::new(false);
         let channel = FakeChannel::new(ChannelKind::Weixin, 100);
         channel.set_fail_remaining(1);
-        let (tx, token, handle) = spawn_router(
-            router_config(),
-            pool_with(&worker),
-            vec![Arc::clone(&channel)],
-        );
+        let (tx, token, handle) =
+            spawn_router(config, pool_with(&worker), vec![Arc::clone(&channel)]);
         tx.send(dm(ChannelKind::Weixin, "peer", "m1", "first"))
             .await
             .unwrap();
@@ -2189,5 +2730,126 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("duplicate"), "{err:#}");
+    }
+
+    // ---- private queue management and progress -----------------------------
+    #[tokio::test(start_paused = true)]
+    async fn queue_private_view_uses_original_chat_and_sender() {
+        let worker = FakeWorker::new(false);
+        let ch = FakeChannel::new(ChannelKind::Qqbot, 2000);
+        let mut config = router_config();
+        config.agents[0].session_scope = crate::config::SessionScope::Shared;
+        let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![ch.clone()]);
+        let k = ch.kind();
+        tx.send(dm(k, "me", "1", "block secret")).await.unwrap();
+        wait_until(|| !worker.started_texts().is_empty()).await;
+        tokio::time::advance(Duration::from_secs(12)).await;
+        for msg in [
+            dm(k, "me", "2", "我的待办\n第二行"),
+            inbound(k, ChatType::Dm, "me", "other", "3", "secret sender"),
+            inbound(k, ChatType::Dm, "else", "me", "4", "secret chat"),
+            dm(k, "me", "5", "/new"),
+            dm(k, "me", "6", " /queue "),
+            dm(k, "other", "7", "/queue"),
+            inbound(k, ChatType::Group, "room", "me", "8", "/queue"),
+            dm(k, "me", "9", "/status"),
+        ] {
+            tx.send(msg).await.unwrap();
+        }
+        wait_until(|| ch.any_text_containing("waiting:")).await;
+        let replies = ch.texts();
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert!(replies[0].contains("已运行 12 秒"));
+        assert!(replies[0].contains("排队 2"));
+        assert!(replies[0].contains("我的待办 第二行"));
+        assert!(replies[0].contains("/new"));
+        assert!(!replies[0].contains("secret"));
+        assert!(!replies[1].contains("已运行"));
+        assert!(replies[1].contains("排队 0"));
+        assert!(replies[2].contains("私聊"));
+        assert!(replies[3].contains("waiting: 4"));
+        finish_router(token, handle).await;
+    }
+
+    #[tokio::test]
+    async fn queue_clear_frees_capacity_preserving_active_and_foreign_fifo() {
+        let worker = FakeWorker::new(false);
+        let ch = FakeChannel::new(ChannelKind::Weixin, 2000);
+        let mut config = router_config();
+        config.agents[0].session_scope = crate::config::SessionScope::Shared;
+        let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![ch.clone()]);
+        let k = ch.kind();
+        tx.send(dm(k, "me", "start", "block")).await.unwrap();
+        wait_until(|| !worker.started_texts().is_empty()).await;
+        for msg in [
+            dm(k, "me", "new", "/new"),
+            inbound(k, ChatType::Dm, "me", "other", "a", "keep sender"),
+            dm(k, "me", "model", "/model test"),
+            inbound(k, ChatType::Dm, "else", "me", "b", "keep chat"),
+        ] {
+            tx.send(msg).await.unwrap();
+        }
+        for i in 4..QUEUE_WAITING_CAPACITY {
+            tx.send(dm(k, "me", &i.to_string(), "drop")).await.unwrap();
+        }
+        for msg in [
+            inbound(k, ChatType::Group, "room", "me", "g", "/clear"),
+            dm(k, "me", "clear", "/clear"),
+            dm(k, "me", "after", "accepted"),
+            dm(k, "me", "clear", "/clear"),
+            dm(k, "me", "status", "/status"),
+        ] {
+            tx.send(msg).await.unwrap();
+        }
+        wait_until(|| ch.any_text_containing("waiting:")).await;
+        assert!(ch.any_text_containing("已清理 30"), "{:?}", ch.texts());
+        assert!(ch.any_text_containing("waiting: 3"));
+        assert!(!ch.any_text_containing("busy"));
+        assert_eq!(worker.started_texts(), ["block"]);
+        worker.gate.notify_one();
+        wait_until(|| ch.any_text_containing("echo:accepted")).await;
+        assert_eq!(
+            worker.started_texts(),
+            ["block", "keep sender", "keep chat", "accepted"]
+        );
+        assert_eq!(worker.new_calls.load(Ordering::SeqCst), 0);
+        finish_router(token, handle).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_progress_once_private_proactive_preserves_reply() {
+        let worker = FakeWorker::new(false);
+        let ch = FakeChannel::new(ChannelKind::Qqbot, 2000);
+        let mut config = router_config();
+        config.agents[0].session_scope = crate::config::SessionScope::Shared;
+        let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![ch.clone()]);
+        let k = ch.kind();
+        tx.send(dm(k, "me", "1", "block secret")).await.unwrap();
+        wait_until(|| !worker.started_texts().is_empty()).await;
+        tx.send(dm(k, "me", "2", "secret followup")).await.unwrap();
+        tx.send(dm(k, "other", "3", "foreign")).await.unwrap();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert!(ch.texts().is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        {
+            let sent = ch.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].chat.chat_id, "me");
+            assert!(matches!(sent[0].reply_context, ReplyContext::Proactive));
+            let text = &sent[0].text;
+            assert!(text.contains("60 秒") && text.contains("排队 1") && text.contains("/stop"));
+            assert!(!text.contains("secret") && !text.contains("foreign"));
+        }
+        tokio::time::advance(Duration::from_secs(120)).await;
+        worker.gate.notify_one();
+        wait_until(|| ch.any_text_containing("echo:foreign")).await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(ch.texts().len(), 4);
+        assert!(matches!(&ch.sent.lock().unwrap()[1].reply_context,
+            ReplyContext::Qqbot { msg_id, msg_seq: 1 } if msg_id == "1"));
+        finish_router(token, handle).await;
     }
 }

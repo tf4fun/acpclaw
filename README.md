@@ -48,7 +48,7 @@ acpclaw check
 acpclaw run
 ```
 
-Send `/status`, then a short prompt. Use Ctrl-C or SIGTERM to stop. All
+Send `/help`, then `/status` and a short prompt. Use Ctrl-C or SIGTERM to stop. All
 commands accept `--config /path/to/acpclaw.toml` (default: `./acpclaw.toml`).
 
 ## Configuration
@@ -76,6 +76,10 @@ allow_from = ["peer@im.wechat"]
   must be advertised by the agent. Relative workspace and state paths resolve
   beside the config. The workspace is **not a sandbox**. `auto_approve`
   (default) grants ACP permission requests; `deny_all` rejects them.
+  For [private approval](docs/approvals.md), set `permission_mode = "ask"`
+  and explicitly whitelist the owner. Only actual ACP permission requests
+  are gated. The tool category alone does not confirm the intended action:
+  reject requests you cannot identify.
 - `allow_from` checks sender IDs, including QQ member openids in groups.
   Omitted allows everyone; `[]` denies everyone. Agent `routes` entries use
   `channel` plus either `chat_id` or `peer_id`. Chat routes win over peer
@@ -139,22 +143,45 @@ MEDIA:exports/data.csv
 
 Relative paths start at the agent's `home_dir`. The chat receives the
 remaining text first, followed by native attachments in order. A reply
-can consist solely of directives. Absolute paths can reference files
-outside the workspace that the daemon can read.
+can consist solely of directives. Absolute paths must stay inside `home_dir`. Parent traversal,
+symlinks and multiply-linked files are rejected at upload time. Copy external
+reports into the workspace first. This guards attachment delivery only; it
+is not a sandbox for the underlying agent.
 
 Weixin uses `https://novac2c.cdn.weixin.qq.com/c2c` by default. To override
 it, set `cdn_base_url` under `[channels.weixin]`.
 
 ## Chat commands
 
+Send a command as a standalone text message without attachments. `/help`
+and `/whoami` run locally after the usual `allow_from`, deduplication and
+routing checks. Both work while the agent is busy and never reach the model.
+
 | Message | Effect |
 | --- | --- |
+| `/help` | List chat commands and their effects. |
+| `/whoami` | In a DM, return only your sender ID for this channel, even in `shared` mode. Groups receive a prompt to use a DM, with no IDs. |
 | `/new` | Wait for earlier turns, then create and save a fresh session. |
 | `/stop` | Cancel the active prompt immediately, keeping queued turns. |
 | `/status` | Show agent, phase, PID, uptime, session, activity and queue depth. |
 | `/model` | Show the current model and IDs advertised by the ACP model selector. |
 | `/model <id>` | Queue a switch to an advertised ID. The choice overrides `model` for this key across `/new` and restarts. |
+| `/queue` | [Check progress](docs/queue.md) and your own pending turns in this DM. |
+| `/clear` | Remove your waiting turns in this DM. Does not stop the active turn or remove scheduled jobs. |
+| `/approve CODE`, `/deny CODE` | Answer a one-time `ask` permission request from the original DM within 60 seconds. |
 | `/jobs` | List schedules and their last run time and outcome since startup. |
+| `/remind 10m 水开了` | [Personal reminders](docs/reminders.md): send a one-off text after a delay. |
+| `/remind daily 08:00 早餐` | Repeat daily at Beijing time (UTC+8), not the UTC cron clock. |
+| `/reminders`, `/cancel <id>` | List or cancel your reminders. Proactive IM delivery is not guaranteed. |
+| `/last` | [Recover a failed reply](docs/outbox.md) as text, without running the task again. |
+| `/recall <keyword>` | [Search local notes and transcripts](docs/recall.md) in a single-owner workspace. |
+
+These personal commands are for DMs only and do not use the model. They are
+separate from configured `[[schedules]]` and do not grant shell access.
+
+Use `/whoami` to verify an already admitted sender. It cannot bypass an
+allowlist for initial setup. Weixin returns `from_user_id`; QQ DMs return
+`user_openid`, which is distinct from the `member_openid` used for QQ groups.
 
 Other text goes to the agent. Each session can queue 32 turns behind its active
 turn. Replies split at 2,000 characters on Weixin and 4,000 on QQ. Typing

@@ -43,8 +43,19 @@ pub struct ModelInfo {
     pub config_id: agent_client_protocol::schema::v1::SessionConfigId,
 }
 
+pub type Approval =
+    Arc<dyn Fn(&'static str) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
 /// Stable handle across child restarts. The router owns per-session ordering.
 pub trait ResidentWorker: Send + Sync {
+    fn prompt_with_approval(
+        &self,
+        chat: ChatKey,
+        text: String,
+        _approval: Option<Approval>,
+    ) -> BoxFuture<'_, Result<TurnResult>> {
+        self.prompt(chat, text)
+    }
     fn model(&self, _chat: ChatKey, _id: Option<String>) -> BoxFuture<'_, Result<ModelInfo>> {
         Box::pin(async { anyhow::bail!("model selection unsupported by this worker") })
     }

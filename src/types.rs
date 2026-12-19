@@ -64,6 +64,8 @@ pub struct OutboundMessage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SlashCommand {
+    Help,
+    Whoami,
     Model(Option<String>),
     Jobs,
     New,

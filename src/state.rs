@@ -193,7 +193,7 @@ async fn write_atomic(
     .map_err(|e| anyhow::anyhow!("state write task failed: {e}"))?
 }
 
-fn write_atomic_blocking(dir: &Path, path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_atomic_blocking(dir: &Path, path: &Path, content: &str) -> Result<()> {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
