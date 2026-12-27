@@ -2,18 +2,34 @@ use std::num::NonZeroUsize;
 
 use anyhow::Result;
 use futures::future::BoxFuture;
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::types::{ChannelKind, ChatKey, InboundMessage, OutboundMessage, ReplyContext};
 
 pub mod qqbot;
+mod quotes;
 pub mod weixin;
+
+fn value_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
 
 /// One receiver loop per enabled channel; sends may overlap receiving.
 pub trait Channel: Send + Sync {
     fn kind(&self) -> ChannelKind;
     fn max_chars(&self) -> NonZeroUsize;
+    fn status(&self) -> &'static str {
+        "running"
+    }
+    fn typing_uses_reply(&self, _chat: &ChatKey) -> bool {
+        false
+    }
     fn run(
         &self,
         inbound: mpsc::Sender<InboundMessage>,

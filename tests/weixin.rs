@@ -222,6 +222,42 @@ fn reply() -> OutboundMessage {
 }
 
 #[tokio::test]
+async fn failed_cursor_write_does_not_end_polling_or_repeat_the_batch() {
+    bounded(async {
+        let http=Http::bind().await;
+        let dir=tempfile::tempdir().unwrap();
+        let store=state::open(dir.path()).await.unwrap();
+        let channel=weixin::build(config(&http),store.clone()).unwrap();
+        let path=dir.path().join("weixin-sync.json");
+        std::fs::create_dir(&path).unwrap();
+        let (tx,mut rx)=mpsc::channel::<acpclaw::types::InboundMessage>(8);
+        let stop=CancellationToken::new();
+        let server=async {
+            post(&http,"getupdates").await.reply(200,json!({"ret":0,"get_updates_buf":"next","msgs":[{
+                "message_id":"a","from_user_id":"peer","item_list":[{"type":1,"text_item":{"text":"test"}}]
+            }]})).await;
+            assert_eq!(rx.recv().await.unwrap().text,"test");
+            let poll=post(&http,"getupdates").await;
+            assert_eq!(poll.body["get_updates_buf"],"next");
+            assert!(channel.status().contains("weixin-sync.json"));
+            std::fs::remove_dir(&path).unwrap();
+            poll.reply(200,json!({"ret":0,"get_updates_buf":"next","msgs":[]})).await;
+            let _held=post(&http,"getupdates").await;
+            assert!(rx.try_recv().is_err());
+            assert_eq!(store.sync("bot").unwrap().sync_buf,"next");
+            assert_eq!(channel.status(),"running");
+        };
+        let poll=channel.run(tx,stop.clone());
+        tokio::pin!(poll);
+        tokio::select! {
+            result=&mut poll=>panic!("poll ended during storage outage: {result:?}"),
+            ()=server=>stop.cancel()
+        }
+        poll.await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
 async fn poll_persists_cursor_and_preserves_new_tokens_during_stale_cleanup() {
     let http = Http::bind().await;
     let dir = tempfile::tempdir().unwrap();
@@ -310,16 +346,21 @@ async fn stale_retry_once_and_bounded_rate_limits() {
         let http = Http::bind().await;
         let dir = tempfile::tempdir().unwrap();
         let channel = weixin::build(config(&http), state::open(dir.path()).await.unwrap()).unwrap();
-        for (error, rate, success) in [
-            (json!({"ret":-1,"errcode":-14}), false, true),
-            (json!({"ret":-2,"errmsg":"prepare failed"}), false, true),
+        let ok = json!({"ret":0});
+        let limited = json!({"ret":-2,"errmsg":"too many requests"});
+        let unknown = json!({"ret":0,"errcode":-2,"msg":"unknown error"});
+        for (first, retry) in [
+            (json!({"ret":-1,"errcode":-14}), &ok),
+            (json!({"ret":-2,"errmsg":"prepare failed"}), &ok),
+            // The only tokenless attempt must not start a new backoff loop.
             (
-                json!({"ret":0,"errcode":-2,"msg":"unknown error"}),
-                false,
-                false,
+                json!({"ret":-2,"message":"Prepare Failed: retry"}),
+                &limited,
             ),
-            (json!({"ret":-2,"errmsg":"too many requests"}), true, false),
+            (unknown.clone(), &unknown),
+            (limited.clone(), &limited),
         ] {
+            let rate = first == limited;
             let server = async {
                 let mut id = None;
                 for i in 0..if rate { 4 } else { 2 } {
@@ -340,20 +381,253 @@ async fn stale_retry_once_and_bounded_rate_limits() {
                     } else {
                         assert!(msg.get("context_token").is_none());
                     }
-                    req.reply(
-                        200,
-                        if success && i == 1 {
-                            json!({"ret":0})
-                        } else {
-                            error.clone()
-                        },
-                    )
-                    .await;
+                    let response = if i == 0 { &first } else { retry };
+                    req.reply(200, response.clone()).await;
                 }
             };
             let (result, ()) = tokio::join!(channel.send(reply()), server);
-            assert_eq!(result.is_ok(), success);
+            if *retry == ok {
+                result.unwrap();
+            } else {
+                let reason = if rate {
+                    "rate limited"
+                } else {
+                    "tokenless retry failed"
+                };
+                assert!(result.unwrap_err().to_string().contains(reason));
+            }
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn send_accepts_success_without_ret_and_rejects_failures() {
+    bounded(async {
+        let http = Http::bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let channel = weixin::build(config(&http), state::open(dir.path()).await.unwrap()).unwrap();
+        for (status, body, ok) in [
+            (200, json!({}), true),
+            (200, json!({"message_id":"123"}), true),
+            (201, json!({"errcode":0}), true),
+            (500, json!({}), false),
+            (200, json!({"errcode":42}), false),
+            (200, json!({"ret":-1}), false),
+        ] {
+            let (result, ()) = tokio::join!(channel.send(reply()), async {
+                post(&http, "sendmessage").await.reply(status, body).await;
+            });
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn denied_senders_do_not_accumulate_weixin_tokens_or_block_the_cursor() {
+    bounded(async {
+        let http = Http::bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = state::open(dir.path()).await.unwrap();
+        let mut cfg = config(&http);
+        cfg.allow_from = Some(vec!["me".into()]);
+        let channel = weixin::build(cfg, store.clone()).unwrap();
+        let (tx, mut rx) = mpsc::channel::<acpclaw::types::InboundMessage>(256);
+        let stop = CancellationToken::new();
+        let server = async {
+            let msgs=(0..=150).map(|n|json!({"message_id":n,
+                "from_user_id":if n==150{"me".into()}else{format!("denied-{n}")},
+                "context_token":"synthetic","item_list":[{"type":1,"text_item":{"text":"hello"}}]
+            })).collect::<Vec<_>>();
+            post(&http, "getupdates")
+                .await
+                .reply(200, json!({"ret":0,"msgs":msgs,"get_updates_buf":"next"}))
+                .await;
+            let _next = post(&http, "getupdates").await;
+            let sync = store.sync("bot").unwrap();
+            assert_eq!(sync.sync_buf, "next");
+            assert_eq!(sync.context_tokens.len(), 1);
+            assert_eq!(sync.context_tokens["me"], "synthetic");
+            assert_eq!(rx.try_recv().unwrap().peer_id, "me");
+            assert!(rx.try_recv().is_err());
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(channel.run(tx, stop.clone()), server);
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn typing_tickets_expire_from_the_cache_after_128_other_senders() {
+    bounded(async {
+        let http = Http::bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let channel = weixin::build(config(&http), state::open(dir.path()).await.unwrap()).unwrap();
+        for n in (0..=128).chain([0]) {
+            let chat = ChatKey {
+                channel: ChannelKind::Weixin,
+                chat_type: ChatType::Dm,
+                chat_id: format!("peer-{n}"),
+            };
+            let server = async {
+                post(&http, "getconfig")
+                    .await
+                    .reply(200, json!({"typing_ticket":"mock"}))
+                    .await;
+                post(&http, "sendtyping")
+                    .await
+                    .reply(200, json!({"ret":0}))
+                    .await;
+            };
+            tokio::join!(channel.send_typing(&chat, None, true), server);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_poll_reports_retry_until_a_valid_response() {
+    bounded(async {
+        let http = Http::bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let channel = weixin::build(config(&http), state::open(dir.path()).await.unwrap()).unwrap();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let server = async {
+            post(&http, "getupdates")
+                .await
+                .reply(503, json!({"ret":-1}))
+                .await;
+            let retry = post(&http, "getupdates").await;
+            assert!(channel.status().contains("retry"), "{}", channel.status());
+            retry.reply(200, json!({"ret":0})).await;
+            let _next = post(&http, "getupdates").await;
+            assert_eq!(channel.status(), "running");
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(channel.run(tx, stop.clone()), server);
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_weixin_attachment_still_prevents_command_dispatch() {
+    bounded(async {
+        let http = Http::bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let channel = weixin::build(config(&http), state::open(dir.path()).await.unwrap()).unwrap();
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel::<acpclaw::types::InboundMessage>(1);
+        let server = async {
+            post(&http,"getupdates").await.reply(200,json!({"ret":0,"msgs":[{
+                "from_user_id":"peer","message_id":"1","item_list":[
+                    {"type":1,"text_item":{"text":"/new"}},{"type":2,"image_item":{"aeskey":"bad"}}
+                ]
+            }]})).await;
+            let m = rx.recv().await.unwrap();
+            assert_eq!(m.text, "/new");
+            assert_eq!(m.attachments.len(), 1);
+            assert!(m.attachments[0].save(dir.path()).await.is_err());
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(channel.run(tx, stop.clone()), server);
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn expired_login_pauses_polling_and_shutdown_interrupts_pause() {
+    for status in [200, 401] {
+        bounded(async {
+            let http = Http::bind().await;
+            let dir = tempfile::tempdir().unwrap();
+            let channel =
+                weixin::build(config(&http), state::open(dir.path()).await.unwrap()).unwrap();
+            let stop = CancellationToken::new();
+            let (tx, _rx) = mpsc::channel(1);
+            let server = async {
+                post(&http, "getupdates")
+                    .await
+                    .reply(status, json!({"ret":-1,"errcode":-14}))
+                    .await;
+                while !channel.status().contains("paused") {
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tokio::time::resume();
+                assert!(channel.status().contains("paused"));
+                assert!(futures::poll!(Box::pin(http.accept())).is_pending());
+                stop.cancel();
+            };
+            let (result, ()) = tokio::join!(channel.run(tx, stop.clone()), server);
+            result.unwrap();
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn voice_transcripts_inline_quotes_and_lossless_bidirectional_ids() {
+    let scenario = async {
+        let http = Http::bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let channel = weixin::build(config(&http), state::open(dir.path()).await.unwrap()).unwrap();
+        let (tx, mut rx) = mpsc::channel::<acpclaw::types::InboundMessage>(10);
+        let stop = CancellationToken::new();
+        let server = async {
+            let request = post(&http, "getupdates").await;
+            let id = u64::MAX - 1;
+            let sent = channel.send_chunk(reply());
+            let respond = async {
+                post(&http, "sendmessage")
+                    .await
+                    .reply(200, json!({"message_id":id}))
+                    .await;
+            };
+            let (result, ()) = tokio::join!(sent, respond);
+            result.unwrap();
+            let voice = |text: &str| json!({"type":3,"voice_item":{"text":text,"media":{"encrypt_query_param":"test"}}});
+            let quoted = |reference: serde_json::Value| json!({"type":1,"text_item":{"text":"/stop"},"ref_msg":reference});
+            let msg = |peer: &str, n: u64, item: serde_json::Value| json!({"from_user_id":peer,"message_id":n,"item_list":[item]});
+            request.reply(200,json!({"ret":0,"msgs":[
+                msg("peer",id-1,voice("/new")),
+                msg("peer",2,voice(" ")),
+                msg("peer",3,quoted(json!({"message_item":{"type":1,"text_item":{"text":"hello"}}}))),
+                msg("peer",4,quoted(json!({"message_item":{"type":2,"image_item":{"file_name":"chart.png"}}}))),
+                msg("peer",5,quoted(json!({"svr_id":id-1}))),
+                msg("peer",6,quoted(json!({"svr_id":id}))),
+                msg("else",7,quoted(json!({"svr_id":id}))),
+                msg("peer",8,quoted(json!({"svr_id":id-2})))
+            ]})).await;
+            let transcribed = rx.recv().await.unwrap();
+            assert_eq!(transcribed.text, "[语音转文字] /new");
+            assert!(transcribed.attachments.is_empty());
+            assert_eq!(transcribed.msg_id, (id - 1).to_string());
+            let voice_only = rx.recv().await.unwrap();
+            assert_eq!(voice_only.attachments.len(), 1);
+            assert!(voice_only.text.is_empty());
+            for quote in [
+                "[引用: hello]",
+                "[引用图片: chart.png]",
+                "[引用: [语音转文字] /new]",
+                "[引用: reply]",
+                "[引用消息内容未缓存]",
+                "[引用消息内容未缓存]",
+            ] {
+                let m = rx.recv().await.unwrap();
+                assert_eq!(m.text, "/stop");
+                assert_eq!(m.quote.as_deref(), Some(quote));
+                assert!(m.attachments.is_empty());
+            }
+            stop.cancel();
+        };
+        let ((), result) = tokio::join!(server, channel.run(tx, stop.clone()));
+        result.unwrap();
+    };
+    bounded(scenario).await;
 }

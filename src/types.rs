@@ -47,6 +47,8 @@ pub struct InboundAttachment {
 }
 
 pub struct InboundMessage {
+    /// Untrusted context for the agent. Never used for command dispatch.
+    pub quote: Option<String>,
     pub attachments: Vec<InboundAttachment>,
     pub chat: ChatKey,
     pub peer_id: String,

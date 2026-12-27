@@ -1,4 +1,5 @@
 use super::*;
+use crate::acp::{ApprovalDecision, ApprovalDetails};
 use crate::types::ChatType;
 use tokio::sync::oneshot;
 
@@ -25,7 +26,7 @@ fn eligible(config: &Config, chat: &ChatKey, peer: &str) -> bool {
         && !peer.trim().is_empty()
         && owners
             .as_ref()
-            .is_some_and(|ids| ids.iter().any(|id| id == peer))
+            .is_some_and(|ids| ids.iter().any(|id| id != "*" && id == peer))
 }
 
 pub(super) fn handle(shared: &RouterShared, message: &InboundMessage) -> bool {
@@ -82,19 +83,19 @@ pub(super) fn callback(
     });
     Some(Arc::new(move |tool| {
         let request = request.clone();
-        Box::pin(async move { request.ask(tool).await })
+        Box::pin(async move { request.ask(&tool).await })
     }))
 }
 
 impl Request {
-    pub(super) async fn ask(&self, tool: &str) -> bool {
+    pub(super) async fn ask(&self, tool: &ApprovalDetails) -> ApprovalDecision {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let (answer, rx) = oneshot::channel();
         let code = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
         {
             let mut pending = self.pending.lock().unwrap();
             if pending.contains_key(&code) {
-                return false;
+                return ApprovalDecision::Cancelled;
             }
             pending.insert(
                 code.clone(),
@@ -106,14 +107,23 @@ impl Request {
             );
         }
         let _registration = Registration(&self.pending, code.clone());
-        let text = format!("ACP 审批：{tool}（60 秒内回复）\n/approve {code}\n/deny {code}");
-        if text.chars().count() > self.channel.max_chars().get() {
-            return false;
-        }
-        let mut reply_context = self.base.clone();
-        if let ReplyContext::Qqbot { msg_seq, .. } = &mut reply_context {
-            *msg_seq = (self.sequence.fetch_add(1, Ordering::SeqCst) + 1) as u32;
-        }
+        let prefix = format!("ACP 审批：{}（60 秒内回复）\n操作详情｜", tool.kind);
+        let suffix = format!("\n/approve {code}\n/deny {code}");
+        let available = self
+            .channel
+            .max_chars()
+            .get()
+            .min(400)
+            .saturating_sub(prefix.chars().count() + suffix.chars().count());
+        let Some(details) = tool.description(available) else {
+            return ApprovalDecision::Cancelled;
+        };
+        let text = format!("{prefix}{details}{suffix}");
+        let reply_context = reply_context(
+            &self.base,
+            &self.chat,
+            self.sequence.fetch_add(1, Ordering::SeqCst),
+        );
         let message = OutboundMessage {
             chat: self.chat.clone(),
             text,
@@ -121,11 +131,17 @@ impl Request {
         };
         tokio::select! {
             biased;
-            _=self.shutdown.cancelled()=>false,
-            _=tokio::time::sleep_until(deadline)=>false,
+            _=self.shutdown.cancelled()=>ApprovalDecision::Cancelled,
+            _=tokio::time::sleep_until(deadline)=>ApprovalDecision::Cancelled,
             result=async{
-                self.channel.send_chunk(message).await.is_ok() && rx.await.unwrap_or(false)
-            }=>result && tokio::time::Instant::now()<deadline,
+                self.channel.send_chunk(message).await.ok()?;
+                rx.await.ok()
+            }=>match result {
+                Some(_) if tokio::time::Instant::now()>=deadline=>ApprovalDecision::Cancelled,
+                Some(true)=>ApprovalDecision::Allow,
+                Some(false)=>ApprovalDecision::Deny,
+                None=>ApprovalDecision::Cancelled,
+            },
         }
     }
 }

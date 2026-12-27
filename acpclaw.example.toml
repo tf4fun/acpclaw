@@ -1,4 +1,5 @@
 log_level = "info"
+# timezone = "Asia/Shanghai" # otherwise cron uses UTC, reminders Asia/Shanghai
 state_dir = "~/.local/state/acpclaw"
 default_agent = "personal"
 
@@ -7,7 +8,11 @@ name = "personal"
 home_dir = "~/agents/personal"
 command = ["opencode", "acp"]
 session_scope = "per_chat" # "shared" for one conversation across all routed chats
-permission_mode = "auto_approve" # or "deny_all"
+permission_mode = "auto_approve" # "ask" for DM approval or "deny_all"
+# inbox_retention_days = 0 # keep all downloads, or set a positive age in days
+# save_memory_on_new = false # ask the previous session to save memory on /new
+# tools = false # stdio MCP schedule and send_file for trusted users
+# With shared sessions, tool writes require one named owner per enabled channel.
 # model = "provider/model"
 # env = { EXAMPLE = "value" }
 routes = [{ channel = "qqbot", chat_id = "group-openid" }]
@@ -17,6 +22,10 @@ enabled = false
 markdown_mode = "strip" # strip (default) or raw
 base_url = "https://ilinkai.weixin.qq.com"
 default_agent = "personal"
+# Upgrading to 0.5: omitting this list with saved QR login admits only the
+# scanner. Other users lose access unless you list them and the scanner here.
+# With token/token_env or no scanner ID, omission still allows everyone.
+# [] denies all. ["*"] opens chat to all without owner privileges.
 allow_from = ["peer@im.wechat"]
 # Omit these to use credentials saved by weixin-login.
 # token_env = "WEIXIN_TOKEN"
@@ -28,13 +37,18 @@ markdown_mode = "strip" # strip (default), native (plain fallback), or raw
 app_id_env = "QQ_APP_ID"
 client_secret_env = "QQ_CLIENT_SECRET"
 default_agent = "personal"
+# Omission or ["*"] admits everyone on QQ. [] denies everyone.
 allow_from = ["user-openid", "member-openid"]
 
 # Enable the delivery channel and replace the target before uncommenting.
 # [[schedules]]
 # name = "morning"
 # agent = "personal"
-# cron = "0 8 * * 1-5" # UTC; alternatively use every_secs = 3600
-# prompt = "Summarize today's priorities from MEMORY.md."
+# cron = "0 8 * * 1-5" # alternatively use every_secs = 3600
+# timezone = "Europe/London" # override the global timezone for this job
+# catch_up_secs = 900 # cron only, 0..86400
+# timeout_secs = 3600 # execution after pickup, 60..86400 seconds
+# permission_mode = "deny_all" # may only restrict the agent
+# prompt = "Check memory/index.md for deadlines. If nothing is due, reply [SILENT]."
 # deliver = { channel = "weixin", chat_type = "dm", chat_id = "peer@im.wechat" }
-# gate_command = ["test", "-s", "MEMORY.md"] # optional, runs in home_dir
+# gate_command = ["test", "-s", "memory/index.md"] # optional, runs in home_dir

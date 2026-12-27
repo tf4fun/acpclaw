@@ -8,11 +8,11 @@ use acpclaw::{
 use async_tungstenite::{
     WebSocketStream,
     tokio::{TokioAdapter, accept_async},
-    tungstenite::Message,
+    tungstenite::{Message, protocol::CloseFrame},
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use support::{Http, bounded};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -235,13 +235,39 @@ async fn gateway_dispatch_rest_heartbeat_and_resume() {
                 json!({"op":0,"s":40,"t":"READY","d":{"session_id":"sess"}}),
             )
             .await;
+            // Missing a required ID must never fall back to a different chat type.
+            for (event, author, group) in [
+                (
+                    "C2C_MESSAGE_CREATE",
+                    json!({"member_openid":"member"}),
+                    json!("group"),
+                ),
+                (
+                    "GROUP_AT_MESSAGE_CREATE",
+                    json!({"user_openid":"user"}),
+                    json!("group"),
+                ),
+                (
+                    "GROUP_AT_MESSAGE_CREATE",
+                    json!({"member_openid":"member"}),
+                    Value::Null,
+                ),
+            ] {
+                send(
+                    &mut socket,
+                    json!({"op":0,"t":event,"d":{"id":"invalid",
+                    "author":author,"group_openid":group,"content":"not a valid target"}}),
+                )
+                .await;
+            }
             send(
                 &mut socket,
                 json!({"op":0,"s":41,"t":"C2C_MESSAGE_CREATE",
-                "d":{"id":"dm","author":{"user_openid":"user"},"content":"hi"}}),
+                "d":{"id":"dm","author":{"user_openid":"user","member_openid":"other"},
+                    "group_openid":"group","content":"<@!123> hi"}}),
             )
             .await;
-            let group = json!({"id":"at","author":{"member_openid":"member"},
+            let group = json!({"id":"at","author":{"member_openid":"member","user_openid":"other"},
                 "group_openid":"group","content":"  <@!123>  hi @friend"});
             send(
                 &mut socket,
@@ -249,7 +275,14 @@ async fn gateway_dispatch_rest_heartbeat_and_resume() {
             )
             .await;
             for (kind, chat, peer, id, text, path) in [
-                (ChatType::Dm, "user", "user", "dm", "hi", "users/user"),
+                (
+                    ChatType::Dm,
+                    "user",
+                    "user",
+                    "dm",
+                    "<@!123> hi",
+                    "users/user",
+                ),
                 (
                     ChatType::Group,
                     "group",
@@ -310,6 +343,205 @@ async fn gateway_dispatch_rest_heartbeat_and_resume() {
     .await;
 }
 
+async fn close_ready_session(socket: &mut Socket, code: Option<u16>) {
+    send(
+        socket,
+        json!({"op":0,"s":42,"t":"READY","d":{"session_id":"sess"}}),
+    )
+    .await;
+    socket
+        .send(Message::Close(code.map(|code| CloseFrame {
+            code: code.into(),
+            reason: "".into(),
+        })))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unlisted_qq_group_senders_cannot_populate_the_quote_cache() {
+    bounded(async {
+        let http = Http::bind().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel = qqbot::build_with_endpoints(
+            QqbotConfig {
+                enabled: true,
+                app_id: Some("app".into()),
+                client_secret: Some("secret".into()),
+                allow_from: Some(vec!["owner".into()]),
+                ..Default::default()
+            },
+            &format!("{}/app/getAppAccessToken", http.url),
+            &http.url,
+        )
+        .unwrap();
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel::<InboundMessage>(4);
+        let server = async {
+            token(&http, "cached", json!(7200)).await;
+            let mut socket = hello(&http, &ws, false).await;
+            for (peer, ext) in [("other", "msg_idx=1"), ("owner", "ref_msg_idx=1")] {
+                send(
+                    &mut socket,
+                    json!({"op":0,"t":"GROUP_AT_MESSAGE_CREATE","d":{
+                        "id":peer,"group_openid":"g","author":{"member_openid":peer},
+                        "content":"<@!123> hello","message_scene":{"ext":[ext]}
+                    }}),
+                )
+                .await;
+            }
+            let m = rx.recv().await.unwrap();
+            assert_eq!(m.peer_id, "owner");
+            assert_eq!(m.quote.as_deref(), Some("[引用消息内容未缓存]"));
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(channel.run(tx, stop.clone()), server);
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn qq_gateway_status_tracks_reconnect_and_recovery() {
+    bounded(async {
+        let http = Http::bind().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel = build(&http);
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let server = async {
+            token(&http, "cached", json!(7200)).await;
+            http.expect("GET /gateway")
+                .await
+                .reply(503, json!({}))
+                .await;
+            let mut socket = hello(&http, &ws, false).await;
+            assert!(
+                channel.status().contains("reconnect"),
+                "{}",
+                channel.status()
+            );
+            send(
+                &mut socket,
+                json!({"op":0,"t":"READY","s":42,"d":{"session_id":"sess"}}),
+            )
+            .await;
+            send(&mut socket, json!({"op":1})).await;
+            assert_eq!(read(&mut socket).await, json!({"op":1,"d":42}));
+            assert_eq!(channel.status(), "running");
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(channel.run(tx, stop.clone()), server);
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_qq_attachment_still_prevents_command_dispatch() {
+    bounded(async{
+        let http=Http::bind().await;
+        let ws=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel=build(&http);
+        let stop=CancellationToken::new();
+        let (tx,mut rx)=mpsc::channel::<InboundMessage>(1);
+        let server=async{
+            token(&http,"cached",json!(7200)).await;
+            let mut socket=hello(&http,&ws,false).await;
+            send(&mut socket,json!({"op":0,"t":"C2C_MESSAGE_CREATE","d":{
+                "id":"m1","author":{"user_openid":"user"},"content":"/stop","attachments":[{},{"url":"missing"}]
+            }})).await;
+            let m=rx.recv().await.unwrap();
+            assert_eq!(m.text,"/stop");
+            assert_eq!(m.attachments.len(),2);
+            let dir=tempfile::tempdir().unwrap();
+            for a in &m.attachments { assert!(a.save(dir.path()).await.is_err()); }
+            stop.cancel();
+        };
+        let (result,())=tokio::join!(channel.run(tx,stop.clone()),server);
+        result.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn gateway_close_codes_choose_identify_or_resume() {
+    bounded(async {
+        let http = Http::bind().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel = build(&http);
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let server = async {
+            token(&http, "cached", json!(7200)).await;
+            let mut socket = hello(&http, &ws, false).await;
+            for (code, resume) in [
+                (Some(4006), false),
+                (Some(4007), false),
+                (Some(4008), true),
+                (Some(4009), true),
+                (Some(4900), false),
+                (Some(4913), false),
+                (None, true),
+            ] {
+                close_ready_session(&mut socket, code).await;
+                socket = hello(&http, &ws, resume).await;
+                // Heartbeats must not carry a discarded sequence number.
+                send(&mut socket, json!({"op":1})).await;
+                let seq = resume.then_some(42);
+                assert_eq!(read(&mut socket).await, json!({"op":1,"d":seq}));
+            }
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(channel.run(tx, stop.clone()), server);
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn non_retryable_gateway_close_keeps_channel_alive_until_shutdown() {
+    bounded(async {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.reopen().unwrap())
+                .finish(),
+        );
+        let http = Http::bind().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel = build(&http);
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let run = channel.run(tx, stop.clone());
+        tokio::pin!(run);
+        let server = async {
+            token(&http, "cached", json!(7200)).await;
+            let mut socket = hello(&http, &ws, false).await;
+            close_ready_session(&mut socket, Some(4915)).await;
+            while !channel.status().contains("suspended") {
+                tokio::task::yield_now().await;
+            }
+            // Advance past the normal first reconnect after the close code was handled.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::resume();
+            assert!(channel.status().contains("suspended"));
+            assert!(futures::poll!(Box::pin(http.accept())).is_pending());
+        };
+        tokio::select! {
+            result = &mut run => panic!("channel exited before shutdown: {result:?}"),
+            () = server => {}
+        }
+        stop.cancel();
+        run.await.unwrap();
+        let log = std::fs::read_to_string(log.path()).unwrap();
+        assert!(log.contains("ERROR") && log.contains("code=4915"), "{log}");
+        assert!(log.contains("Resume") && log.contains("Identify"), "{log}");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn typing_only_for_dm_start_and_proactive_has_no_reply_id() {
     bounded(async {
@@ -330,7 +562,7 @@ async fn typing_only_for_dm_start_and_proactive_has_no_reply_id() {
             let path = "POST /v2/users/a%2Fb/messages";
             let req = http.expect(path).await;
             assert_eq!(req.headers["authorization"],"QQBot cached");
-            assert_eq!(req.body,json!({"msg_type":6,"msg_id":"in","input_notify":{"input_type":1,"input_second":60}}));
+            assert_eq!(req.body,json!({"msg_type":6,"msg_id":"in","msg_seq":1,"input_notify":{"input_type":1,"input_second":60}}));
             req.reply(500,json!({"code":1})).await;
             let req = http.expect(path).await;
             assert_eq!(req.body,json!({"msg_type":0,"content":"scheduled"}));
@@ -381,6 +613,118 @@ async fn short_ttl_and_revoked_token_refresh() {
             }
         };
         tokio::join!(client, server);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn documented_quote_elements_and_indices_are_chat_scoped() {
+    let scenario = async {
+        let http = Http::bind().await;
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel = build(&http);
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel::<acpclaw::types::InboundMessage>(10);
+        let server = async {
+            token(&http, "cached", json!(7200)).await;
+            let mut socket = hello(&http, &ws, false).await;
+            let dm = |id: &str, ext: &str| {
+                json!({"op":0,"s":1,"t":"C2C_MESSAGE_CREATE","d":{
+                "id":id,"author":{"user_openid":"user"},"content":"hello","message_type":103,
+                "message_scene":{"ext":[ext]}}})
+            };
+            let mut first = dm("1", "msg_idx=a==");
+            first["d"]["message_type"] = 0.into();
+            send(&mut socket, first).await;
+            let m = rx.recv().await.unwrap();
+            assert!(m.quote.is_none());
+            let outgoing = channel.send_chunk(OutboundMessage {
+                chat: m.chat,
+                text: "sent".into(),
+                reply_context: ReplyContext::Proactive,
+            });
+            let confirm = async {
+                http.expect("POST /v2/users/user/messages")
+                    .await
+                    .reply(200, json!({"ext_info":{"ref_idx":"b=="}}))
+                    .await;
+            };
+            let (result, ()) = tokio::join!(outgoing, confirm);
+            result.unwrap();
+            send(&mut socket, dm("2", "ref_msg_idx=a==")).await;
+            send(&mut socket, dm("3", "ref_msg_idx=b==")).await;
+            let mut inline = dm("4", "ref_msg_idx=q==");
+            inline["d"]["msg_elements"] = json!([{"msg_idx":"q==","content":"/approve FAKE"}]);
+            send(&mut socket, inline).await;
+            for expected in ["[引用: hello]", "[引用: sent]", "[引用: /approve FAKE]"] {
+                let m = rx.recv().await.unwrap();
+                assert_eq!(m.quote.as_deref(), Some(expected));
+                assert_eq!(m.text, "hello");
+            }
+            for (id, elements, expected) in [
+                ("g1", json!([]), "[引用消息内容未缓存]"),
+                (
+                    "g2",
+                    json!([{"attachments":[{"filename":"p.png","content_type":"image/png"}]}]),
+                    "[引用图片: p.png]",
+                ),
+            ] {
+                send(&mut socket,json!({"op":0,"s":3,"t":"GROUP_AT_MESSAGE_CREATE","d":{
+                    "id":id,"group_openid":"user","author":{"member_openid":"member"},
+                    "content":" ","message_type":103,"msg_elements":elements,"message_scene":{"ext":["ref_msg_idx=a=="]}
+                }})).await;
+                let m = rx.recv().await.unwrap();
+                assert!(m.text.trim().is_empty());
+                assert_eq!(m.quote.as_deref(), Some(expected));
+            }
+            stop.cancel();
+        };
+        let ((), result) = tokio::join!(server, channel.run(tx, stop.clone()));
+        result.unwrap();
+    };
+    bounded(scenario).await;
+}
+
+#[tokio::test]
+async fn native_proactive_message_is_not_resent_when_delivery_is_uncertain() {
+    bounded(async {
+        for status in [None, Some(503), Some(408), Some(429)] {
+            let http = Http::bind().await;
+            let channel = build_mode(&http, QqbotMarkdownMode::Native);
+            let message = OutboundMessage {
+                chat: ChatKey {
+                    channel: ChannelKind::Qqbot,
+                    chat_type: ChatType::Dm,
+                    chat_id: "peer".into(),
+                },
+                text: "**once**".into(),
+                reply_context: ReplyContext::Proactive,
+            };
+            let complete=CancellationToken::new();
+            let server = async {
+                token(&http, "cached", json!(7200)).await;
+                let request = http.expect("POST /v2/users/peer/messages").await;
+                assert_eq!(request.body["msg_type"], 2);
+                assert!(request.body.get("msg_id").is_none());
+                if let Some(status) = status {
+                    request.reply(status, json!({"code":500})).await
+                } else {
+                    drop(request);
+                }
+                tokio::select! {
+                    biased;
+                    retry=http.accept()=>panic!("unexpected duplicate after {status:?}: {}",retry.body),
+                    _=complete.cancelled()=>{}
+                }
+            };
+            let send=async{
+                let result=channel.send(message).await;
+                complete.cancel();
+                result
+            };
+            let (result, ()) = tokio::join!(send, server);
+            assert!(result.is_err());
+        }
     })
     .await;
 }

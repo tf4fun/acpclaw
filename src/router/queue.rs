@@ -3,6 +3,7 @@ use crate::types::ChatType;
 use tokio::time::Instant;
 
 struct Active {
+    downloading: Option<CancellationToken>,
     chat: ChatKey,
     peer: Option<String>,
     started: Instant,
@@ -15,9 +16,51 @@ pub(super) struct QueueHandle {
 }
 
 impl QueueHandle {
-    pub(super) fn snapshot(&self) -> (bool, usize) {
-        (self.active.is_some(), self.waiting.len())
+    pub(super) fn snapshot(&self, message: &InboundMessage) -> (Option<Duration>, usize, bool) {
+        let active = self.active.as_ref();
+        let own = active.is_some_and(|a| {
+            a.chat == message.chat && a.peer.as_ref().is_none_or(|p| p == &message.peer_id)
+        });
+        (active.map(|a| a.started.elapsed()), self.waiting.len(), own)
     }
+}
+
+pub(super) fn stop_download(shared: &RouterShared, key: &TurnKey) -> bool {
+    let queues = shared.lock_queues();
+    if let Some(token) = queues
+        .get(key)
+        .and_then(|q| q.active.as_ref())
+        .and_then(|a| a.downloading.as_ref())
+    {
+        token.cancel();
+        return true;
+    }
+    false
+}
+
+// The worker has no turn yet during download. Serialize the handoff with
+// /stop so that an acknowledged cancellation cannot reach session/prompt.
+pub(super) async fn download(
+    shared: &RouterShared,
+    key: &TurnKey,
+    shutdown: &CancellationToken,
+    work: impl Future<Output = ()>,
+) -> bool {
+    let stop = shutdown.child_token();
+    {
+        let mut queues = shared.lock_queues();
+        let Some(active) = queues.get_mut(key).and_then(|q| q.active.as_mut()) else {
+            return false;
+        };
+        active.downloading = Some(stop.clone());
+    }
+    let result = stop.run_until_cancelled(work).await;
+    let mut queues = shared.lock_queues();
+    let Some(active) = queues.get_mut(key).and_then(|q| q.active.as_mut()) else {
+        return false;
+    };
+    active.downloading = None;
+    result.is_some() && !stop.is_cancelled()
 }
 
 fn owned(job: &Job, chat: &ChatKey, peer: &str) -> bool {
@@ -90,6 +133,23 @@ pub(super) fn command(
     Some(text)
 }
 
+fn revoked(job: &Job) -> bool {
+    job.schedule
+        .as_ref()
+        .and_then(|run| run.reminder.as_ref())
+        .is_some_and(|r| r.cancelled.is_cancelled())
+}
+
+// Serialize /cancel with both enqueue and pickup. A due task may still be
+// in the event channel, so the enqueue side checks the token as well.
+pub(super) fn revoke(shared: &RouterShared, token: &CancellationToken) {
+    let mut queues = shared.lock_queues();
+    token.cancel();
+    for queue in queues.values_mut() {
+        queue.waiting.retain(|job| !revoked(job));
+    }
+}
+
 pub(super) fn enqueue(
     shared: &Arc<RouterShared>,
     joinset: &mut JoinSet<()>,
@@ -97,6 +157,9 @@ pub(super) fn enqueue(
     shutdown: &CancellationToken,
 ) -> EnqueueOutcome {
     let mut queues = shared.lock_queues();
+    if revoked(&job) {
+        return EnqueueOutcome::Cancelled;
+    }
     // A panic can leave a stale entry. Normally the consumer removes itself.
     if queues.get(&job.turn).is_some_and(|q| q.task.is_finished()) {
         queues.remove(&job.turn);
@@ -113,6 +176,11 @@ pub(super) fn enqueue(
             waiting: VecDeque::new(),
         });
     if queue.waiting.len() >= QUEUE_WAITING_CAPACITY + usize::from(queue.active.is_none()) {
+        if let Some(run) = job.schedule
+            && let Some(done) = run.done
+        {
+            let _ = done.send("busy");
+        }
         return EnqueueOutcome::Busy;
     }
     queue.waiting.push_back(job);
@@ -123,7 +191,7 @@ async fn queue_loop(shared: Arc<RouterShared>, key: TurnKey, shutdown: Cancellat
     while !shutdown.is_cancelled() {
         // Pickup, clear and retirement share one lock. No producer can append
         // between observing an empty FIFO and removing its consumer.
-        let (job, started) = {
+        let (mut job, started) = {
             let mut queues = shared.lock_queues();
             let Some(queue) = queues.get_mut(&key) else {
                 return;
@@ -134,16 +202,17 @@ async fn queue_loop(shared: Arc<RouterShared>, key: TurnKey, shutdown: Cancellat
             };
             let started = Instant::now();
             queue.active = Some(Active {
+                downloading: None,
                 chat: job.chat.clone(),
                 peer: job.peer_id.clone(),
                 started,
             });
             (job, started)
         };
-        let status = job.schedule.clone();
+        let done = job.schedule.as_mut().and_then(|s| s.done.take());
         let outcome = run(&shared, job, started, &shutdown).await;
-        if let Some(status) = status {
-            status.finish(outcome);
+        if let Some(done) = done {
+            let _ = done.send(outcome);
         }
     }
 }

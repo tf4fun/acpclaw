@@ -1,105 +1,174 @@
-# acpclaw design
+# acpclaw 0.5 design
 
-One Tokio process runs one resident stdio child per agent and one receiver per
-enabled channel. An agent's `home_dir` is its workspace, not a security sandbox.
-Workers stay up even when all chats are quiet.
+A single Tokio daemon connects Weixin long polling and the QQ WebSocket
+gateway to one resident ACP stdio process per configured agent. The daemon
+owns admission, scheduling and IM delivery. Each agent runs with the OS
+privileges of the service account and has its own working directory.
 
-## Configuration and entry points
+## Startup and ownership
 
-`main.rs` parses `run`, `check` or `weixin-login` with `--config` (default
-`acpclaw.toml`). `config.rs` defines the strict TOML schema; see
-[`acpclaw.example.toml`](acpclaw.example.toml).
+- `init-agent` creates missing workspace files. `weixin-login` saves the QR
+  login locally. Stop the daemon before changing accounts.
+- `check` and `run` validate the strict [TOML schema](acpclaw.example.toml),
+  agent directories and executables. Paths resolve relative to the config.
+  The selected Weixin login, endpoint and effective sender policy are
+  resolved together once. `check` does no network I/O and writes no state.
+- An explicit `allow_from` wins, including `[]` for nobody. Omitting it
+  on a saved Weixin QR login with a scanner ID admits only that scanner.
+  Omission on QQ, with explicit Weixin tokens or with an unknown scanner
+  admits everyone. `["*"]` explicitly opens either channel. Both commands
+  warn about open channels and the default `auto_approve` policy.
+- `run` needs at least one enabled channel. It keeps an exclusive lock on
+  `state_dir/daemon.lock` until shutdown. Workers and gate commands have
+  channel secret environment variables removed. Agents may have their own
+  explicit environment overrides.
 
-| Scope | Fields and rules |
+## From inbound message to reply
+
+1. Channel adapters normalize events into a bounded queue. A `ChatKey`
+   identifies a channel, DM or group, and chat ID. Sender identity is
+   independent. Quotes are separate context. Weixin voice transcripts
+   receive a fixed prefix and replace the audio download. Filenames, quotes
+   and voice transcripts cannot issue slash commands.
+2. The router checks the effective sender policy and deduplicates recent
+   message IDs per channel (10 minutes, 4,096 entries). Routing precedence
+   is chat ID, sender ID, channel default, then global default. An unmatched
+   message is dropped. Attachment downloads wait for admission and dequeue.
+3. A `TurnKey` combines an agent with a chat. `session_scope = "shared"`
+   substitutes one internal key for all chats on that agent. This shares
+   history, model selection and session controls. Each job retains the real
+   origin for replies, approvals, tools and transcript metadata.
+4. Each key has one active job and up to 32 waiting. `/new` and `/model`
+   run in order. `/stop` bypasses the queue. `/queue` and `/clear` are
+   restricted to the caller's own DM jobs. `/status` shows channels,
+   elapsed time, queue depth and available usage. A live plan step is
+   visible in its originating chat. Local replies reserve their order per
+   chat and use separate channel budgets of 128 pending and 8 active sends.
+5. A worker registers a collector before sending `session/prompt`.
+   Only live agent text chunks contribute to the final answer. Message
+   IDs and tool boundaries keep distinct replies and `MEDIA:` directives
+   on separate lines. The transcript precedes scheduled silence
+   detection, gateway notices, attachment extraction and formatting.
+   A limit with partial output adds the stop reason, counts as session
+   use and bypasses both silence detection and attachment extraction.
+6. Delivery splits on Unicode character boundaries, preferring whitespace.
+   Weixin accepts 2,000 characters per chunk and QQ 4,000. QQ typing,
+   approvals, tool sends and final messages share the original message's
+   sequence. After four DM or five group replies, use proactive delivery.
+   Failed interactive text can be retrieved with [`/last`](docs/outbox.md).
+   See [IM payloads and reconnect rules](docs/IM_PROTOCOLS.md).
+
+## Worker lifecycle and permissions
+
+The supervisor starts argv directly in the workspace and manages a process
+group. A stable handle survives child restarts. The pinned ACP SDK connects
+over newline-delimited JSON. The supervisor drains stderr independently,
+limits initialization to 30 seconds and retries failures after 1, 2, 4, …
+60 seconds. A healthy minute resets the delay.
+
+On first use, load the persisted session if supported, falling back to a
+new session. Apply the advertised model selector. A retired saved override
+is cleared with a notice on a later visible reply. An invalid configured
+model remains an error. Persist new IDs before publishing them.
+
+The per-key lock covers setup, the prompt and transcript writes. A turn's
+cancellation token survives startup and backoff. `/stop` cancels setup or
+sends `session/cancel` and allows three seconds for a response. A stuck
+agent loses its connection and is restarted. Other active sessions on
+that process fail too. Queued jobs wait for readiness. Active prompts are
+never replayed. SIGINT or SIGTERM interrupts backoff and channel waits,
+cancels work, closes stdin and reaps workers.
+
+`permission_mode` defaults to `auto_approve`. `deny_all` selects a denial.
+[`ask`](docs/approvals.md) requires an eligible named sender in the same
+DM, a one-time code and a response within 60 seconds. Tool updates are
+merged by ID within the turn. Summaries are bounded, sanitized and masked
+on a best-effort basis. A cancelled turn grants no permissions. Only
+operations for which the agent requests ACP permission pass this check.
+
+## Schedules and reminders
+
+Configured jobs have a fixed agent and destination. The cron clock uses
+the job zone, then the global zone, then UTC. Daily reminders use the
+global zone or Asia/Shanghai. Local times in a gap advance to the next
+valid minute. Repeated times use the earlier occurrence. Cron catch-up
+is opt-in, bounded to one day, and selects only the latest occurrence.
+A new expression or zone starts a new baseline. Interval jobs wait one
+period at startup. Gate argv runs in the agent workspace with a 60-second
+limit and process-group cleanup.
+
+A job records its claim **before** starting external work. An unfinished
+claim is reported as interrupted after restart. Each occurrence has at
+most one automatic attempt, so a crash can lose a delivery. Dynamic
+[reminders and agent-created tasks](docs/reminders.md) share one writer,
+quota and ID space. The writer persists a claim and advances recurrences
+before dispatch. It rechecks channel access and routing for due items.
+Jobs for enabled channels that failed to load remain unclaimed.
+
+A malformed schedule journal is preserved under a unique backup name and
+replaced with a fresh baseline. Storage errors pause the affected job with
+exponential backoff. A failed claim is skipped. An outcome write can be
+retried without repeating the action. Status shows the outcome during
+this retry. Storage alerts use a nonblocking enqueue. The reminder writer compares the
+last committed bytes before writing or resuming after errors.
+
+Scheduled prompts use the same FIFO as chat and have a one-hour execution
+limit by default (`timeout_secs` for configured jobs). Only one-shot
+prompts refused by a full queue before pickup retry after 5 and 15 seconds.
+Permissions can only tighten. Unattended `ask` prefers an unambiguous
+`reject_once`, counts skips and reports agent-initiated aborts as failures. A standalone final `[SILENT]` line suppresses the whole reply.
+Failure notices are rate-limited and persisted before sending. Delivery
+failure does not trigger a second message to the same destination.
+
+## Optional MCP tools
+
+With `tools = true`, session creation and load advertise the daemon's
+resolved executable with argument `mcp`. The agent starts that stdio
+relay. It forwards bounded requests to `state_dir/mcp.sock`, mode `0600`.
+The daemon handles initialization, ping, tool listing and calls. Limits are
+64 KiB per message, 16 simultaneous connections and 60 seconds per call.
+The relay discards excess input through the newline, reports a per-request
+error on oversize or socket loss, and never replays an ambiguous call.
+
+A random environment token belongs to one live ACP session and expires
+on replacement or process change. During a prompt, a scoped handler binds
+the token to the actual sender and chat. Tool arguments cannot select a
+destination. Writes require a named sender and, for shared sessions, one
+named owner on every enabled channel. `schedule` is DM-only. `send_file`
+uses the same workspace checks and reply sequencing as final attachments.
+Scheduled and memory-save turns receive no handler. These checks protect
+against accidental misrouting. An untrusted same-account process can
+access local files and other processes.
+
+## Persistent data
+
+The state directory is private (`0700`). State writers serialize changes
+and replace JSON via private temporary files and file sync. Rename commits
+the change. A directory sync failure then warns about possible data loss on
+power failure. External IDs never become state filenames.
+
+| File | Contents |
 | --- | --- |
-| Root | `log_level` (info), `state_dir` (`~/.local/state/acpclaw`), optional `default_agent`, nonempty `agents`. Expand `~/`; resolve relative paths against the config file. |
-| `[[agents]]` | Unique nonblank `name`, distinct existing `home_dir`, nonempty `command` argv (no shell), optional `env` string map, `model`, `permission_mode` (`auto_approve` by default or `deny_all`), `routes` array. Resolve executables using the child's cwd and effective PATH. |
-| Both channel tables | `enabled` defaults false. Optional `default_agent` and `allow_from` (peer IDs; omitted allows all, empty denies all). All agent references must resolve. |
-| `[channels.weixin]` | `base_url` defaults to `https://ilinkai.weixin.qq.com`. Use `account_id` with `token` or `token_env`, otherwise the saved login and its optional returned base URL. An account selector must match saved credentials. |
-| `[channels.qqbot]` | `app_id` or `app_id_env`, `client_secret` or `client_secret_env`. |
+| `sessions.json` | Structured turn key, ACP session ID, optional model and empty-session marker |
+| `weixin-credentials.json` | Login token, account, scanner ID and optional endpoint |
+| `weixin-sync.json` | Cursors and context tokens per account |
+| `schedules.json` | Configured schedule baselines, claims, outcomes and alert history |
+| `reminders.json` | Personal reminders, dynamic prompts, recurrence and failure state |
+| `outbox.json` | Bounded, short-lived failed DM replies |
 
-Each literal/environment pair is mutually exclusive. Resolve configured secrets
-only for enabled channels; never log secret values. `check` validates locally
-without spawning, contacting servers or writing state. `weixin-login` needs only
-parsed config, a valid base URL and writable state; it can bootstrap a disabled
-channel. `run` validates, opens state, starts all workers and wires receivers
-and router. Require at least one enabled channel for `run`.
+The workspace holds plaintext memory and UTC conversation logs shared by
+all chats on the agent. Missing templates are created without replacing
+edits. Template creation, memory reads and history appends follow links
+to the owner's notes. Search and outbound attachments skip links.
+A new session gets a bounded memory preamble. Optional
+`save_memory_on_new` gives a used session up to 120 seconds to update
+notes before reset. [`/recall`](docs/recall.md) searches in reverse order
+under a time and byte budget and requires a single owner.
 
-## Message path
+Downloads go to `.inbox`. Capable agents also receive up to four inline
+images of at most 5 MiB each. Optional retention scans only direct regular
+files at startup and daily. Outbound media is opened relative to pinned
+workspace directory descriptors. Symlinks, multiple hard links, parent
+traversal and files over 25 MiB are rejected.
 
-1. `channels/{weixin,qqbot}.rs` normalize text into `types::InboundMessage`
-   on a bounded Tokio mpsc. `ChatKey = (channel, chat_type, chat_id)`; DM
-   chat ID equals peer ID, group chat ID identifies the group, not its sender.
-2. `router.rs` checks channel and sender, ignores empty text, and deduplicates
-   `(channel, msg_id)` in memory (10 minutes, 4096 entries, oldest first).
-   A route requires `channel` and exactly one of `chat_id` or `peer_id`.
-   Match chat first, then peer, channel default, global default; reject duplicate
-   selectors at validation. Drop unmatched messages.
-3. Maintain a FIFO per `TurnKey = (agent, ChatKey)` with one active job and
-   up to 32 waiting. Reply busy on overflow. The receiver never awaits a
-   long-running turn. Different keys progress independently. Release an empty
-   queue after its last job; keep the worker and session.
-4. Match exact trimmed commands. `/new` is a FIFO barrier: create and persist
-   a fresh session before acknowledging. `/stop` bypasses the FIFO to cancel
-   only the current prompt, leaving queued jobs intact. `/status` immediately
-   reports agent, phase, PID, uptime, session ID, active state and waiting
-   count. Unknown commands are ordinary text.
-5. A job includes ordered delivery through the originating `Channel::send`.
-   Split completed text on Unicode scalar boundaries, preferring whitespace
-   without losing characters (Weixin 2000, QQ 4000). Reuse the inbound reply
-   context; derive missing context from peer state or inbound message ID.
-   Number QQ chunks from 1 per inbound ID. On delivery failure stop the
-   remaining chunks, log a redacted error and advance the queue.
-
-## Resident ACP lifecycle (`acp.rs`)
-
-- `WorkerPool` returns stable `ResidentWorker` handles. Each supervisor spawns
-  argv in `home_dir` with env overrides, piped stdio, `kill_on_drop` and a
-  Unix process group. Drain stderr independently. Follow `attyd`'s
-  `ConnectTo<Client>` pattern: bridge UTF-8 NDJSON with `Lines::new` (flush
-  each line); drive transport, SDK and child wait concurrently. Drain accepted
-  frames on EOF. Use pinned SDK 2.0.0, `Client.builder().on_receive_dispatch`
-  and `connect_with`; initialize with `InitializeRequest::new(ProtocolVersion::V1)`.
-- On first use per child generation, `session/load` the stored SDK `SessionId`
-  if supported. Ignore replay updates. If absent, unsupported or rejected,
-  `session/new` with absolute workspace cwd. `/new` always skips load.
-  Apply configured model via the advertised model config option or report an
-  explicit unsupported-model error. Persist a new ID before publishing it.
-- Register a collector by session before `session/prompt`; append only live
-  `SessionUpdate::AgentMessageChunk` text in order. Resolve `TurnResult` on
-  prompt response. Process dispatch and `session/cancel` notifications while
-  requests are pending; never hold a worker-wide lock across a prompt.
-  Keep the slot until cancellation completes. For `session/request_permission`
-  select an offered `AllowOnce` (else `AllowAlways`) for auto approval or
-  `RejectOnce` (else `RejectAlways`) for denial; return cancelled if unavailable.
-- Unexpected exit, transport failure or failed initialization: reap, discard
-  generation-local collectors and loaded IDs, fail active turns without
-  replaying prompts, then restart after 1, 2, 4, …, 60 seconds (reset after
-  60 seconds healthy). Queued jobs wait for readiness; resume lazily on use.
-  On SIGINT/SIGTERM stop ingress and new jobs, cancel prompts, interrupt
-  backoff, close stdin, allow one second, then kill and reap remaining children.
-
-## State (`state.rs`)
-
-Single daemon writer; run login with the daemon stopped. Under `state_dir`
-(`0700`), store `sessions.json` (array of `SessionRecord` with structured
-keys), `weixin-credentials.json` (`WeixinCredentials`) and `weixin-sync.json`
-(map of account ID to `WeixinSync { sync_buf, context_tokens }`). Never use
-external IDs in paths. Load missing files as empty; report malformed JSON.
-Serialize updates per file, write a unique same-directory `0600` temp file,
-sync, rename, sync the directory and publish the snapshot. No durable turn
-queue or exactly-once delivery guarantee.
-
-## Channel boundaries
-
-`channels/mod.rs` exposes `Channel::{kind,max_chars,run,send}`. Share one
-instance for receiving and replying. Follow [verified payloads](docs/IM_PROTOCOLS.md).
-
-- **Weixin:** QR ticket → print URL → poll to confirmation/expiry. Long-poll
-  from saved cursor; timeout preserves it. Save cursor and latest peer tokens
-  together after batch handoff. Prefer latest token on send. Retry stale `-14`
-  or matching `-2` once without token; bound other rate-limit retries.
-- **QQ:** share a token cache refreshing below 120 seconds. Discover gateway,
-  Hello → Identify/Resume, heartbeat with last sequence, monitor ACK, reconnect
-  with capped backoff and clear invalid sessions. Map C2C and group mentions
-  to DM/group; reply by REST using chat ID and original message ID.
+See the [change notes](CHANGELOG.md) before upgrading or restoring state.

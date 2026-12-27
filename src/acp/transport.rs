@@ -86,9 +86,8 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
+            .kill_on_drop(true)
+            .process_group(0);
         let mut child = command.spawn().map_err(Error::into_internal_error)?;
         if let Some(pid) = child.id()
             && let Ok(mut slot) = self.pid_slot.lock()
@@ -226,7 +225,6 @@ impl ProcessGuard {
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
         if let Some(id) = self.0.id()
             && let Some(pid) = rustix::process::Pid::from_raw(id.cast_signed())
         {
@@ -256,35 +254,14 @@ fn ndjson_lines<R>(reader: R) -> impl Stream<Item = std::io::Result<String>> + S
 where
     R: AsyncBufRead + Send + Unpin + 'static,
 {
-    stream::unfold(
-        (reader, Vec::<u8>::new(), false),
-        move |(mut reader, mut line, finished)| async move {
-            if finished {
-                return None;
-            }
-            loop {
-                let available = match reader.fill_buf().await {
-                    Ok(available) => available,
-                    Err(error) => return Some((Err(error), (reader, line, true))),
-                };
-                if available.is_empty() {
-                    if line.is_empty() {
-                        return None;
-                    }
-                    return Some((decode_line(line), (reader, Vec::new(), true)));
-                }
-
-                let newline = available.iter().position(|byte| *byte == b'\n');
-                let consumed = newline.map_or(available.len(), |index| index + 1);
-                let content = newline.map_or(available, |index| &available[..index]);
-                line.extend_from_slice(content);
-                reader.consume(consumed);
-                if newline.is_some() {
-                    return Some((decode_line(line), (reader, Vec::new(), false)));
-                }
-            }
-        },
-    )
+    stream::unfold(Some(reader.split(b'\n')), |reader| async move {
+        let mut reader = reader?;
+        match reader.next_segment().await {
+            Ok(Some(line)) => Some((decode_line(line), Some(reader))),
+            Ok(None) => None,
+            Err(error) => Some((Err(error), None)),
+        }
+    })
 }
 
 fn decode_line(mut line: Vec<u8>) -> std::io::Result<String> {
@@ -299,6 +276,36 @@ fn decode_line(mut line: Vec<u8>) -> std::io::Result<String> {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    #[tokio::test]
+    async fn malformed_frame_is_local_but_mid_frame_read_error_ends_stream() {
+        struct Broken;
+        impl tokio::io::AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+            }
+        }
+        use std::io::ErrorKind::{BrokenPipe, InvalidData};
+        let input = tokio::io::AsyncReadExt::chain(&b"\xff\n\r\nok\npartial"[..], Broken);
+        let lines = ndjson_lines(BufReader::new(input))
+            .take(5)
+            .map(|line| line.map_err(|e| e.kind()))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            lines,
+            [
+                Err(InvalidData),
+                Ok("".into()),
+                Ok("ok".into()),
+                Err(BrokenPipe)
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn preserves_large_utf8_lines_and_resets_at_newlines() {
