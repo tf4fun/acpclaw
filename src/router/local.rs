@@ -79,6 +79,34 @@ impl Replies {
     }
 }
 
+/// Full text of the latest shortened reply per chat. Memory only: the
+/// transcript is the durable copy.
+#[derive(Default)]
+pub(super) struct FullReplies(Mutex<VecDeque<(ChatKey, String)>>);
+
+impl FullReplies {
+    const CHATS: usize = 32;
+    const MAX_TEXT: usize = 64 * 1024;
+
+    pub(super) fn save(&self, chat: &ChatKey, mut text: String) {
+        outbox::clip(&mut text, Self::MAX_TEXT);
+        let mut saved = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        saved.retain(|(key, _)| key != chat);
+        if saved.len() == Self::CHATS {
+            saved.pop_front();
+        }
+        saved.push_back((chat.clone(), text));
+    }
+
+    pub(super) fn get(&self, chat: &ChatKey) -> Option<String> {
+        let saved = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        saved
+            .iter()
+            .find(|(key, _)| key == chat)
+            .map(|(_, text)| text.clone())
+    }
+}
+
 impl RouterShared {
     pub(super) fn replies(&self, kind: ChannelKind) -> &Replies {
         match kind {

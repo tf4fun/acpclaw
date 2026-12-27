@@ -36,8 +36,61 @@ pub struct WorkerStatus {
     pub prompting: bool,
 }
 
+/// Agent text from one turn, including what it said between tool calls.
+#[derive(Debug, Default)]
+pub struct Reply {
+    pub text: String,
+    /// Offsets where text resumed after a new tool call.
+    steps: Vec<usize>,
+}
+
+impl Reply {
+    pub(crate) fn push(&mut self, text: &str, boundary: bool, step: bool) {
+        if (boundary || step)
+            && !self.text.is_empty()
+            && !self.text.ends_with('\n')
+            && !text.starts_with('\n')
+        {
+            self.text.push('\n');
+        }
+        if step {
+            self.steps.push(self.text.len());
+        }
+        self.text.push_str(text);
+    }
+
+    /// Text since the last tool call. A tail that is blank or only sends
+    /// files says nothing, so step back to the latest one with a body.
+    pub fn conclusion(&self) -> &str {
+        self.conclusion_with_hint().0
+    }
+
+    pub(crate) fn conclusion_with_hint(&self) -> (&str, bool) {
+        // Measure each step once, including the text before the first tool.
+        let mut end = self.text.len();
+        let mut steps = self.steps.iter().rev().copied().chain([0]).map(|start| {
+            let len = crate::media::body_len(&self.text[start..end]);
+            end = start;
+            (start, len)
+        });
+        match steps.find(|&(_, len)| len > 0) {
+            Some((start, len)) => (&self.text[start..], steps.any(|(_, n)| n > len)),
+            None => (&self.text, false),
+        }
+    }
+}
+
+impl From<String> for Reply {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            steps: Vec::new(),
+        }
+    }
+}
+
 pub enum TurnResult {
-    Completed(String),
+    Completed(Reply),
     /// Limit reached with useful text. Never execute directives from this body.
     Partial(String),
     Cancelled,

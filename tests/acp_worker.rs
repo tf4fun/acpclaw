@@ -77,6 +77,7 @@ fn scenario_with(
     }
     let agent = AgentConfig {
         tools: false,
+        reply_mode: Default::default(),
         save_memory_on_new: false,
         inbox_retention_days: 0,
         session_scope: Default::default(),
@@ -271,7 +272,7 @@ async fn prompt(
 
 fn completed(result: TurnResult) -> String {
     match result {
-        TurnResult::Completed(text) => text,
+        TurnResult::Completed(reply) => reply.text,
         TurnResult::Partial(text) => panic!("expected Completed, got partial text: {text}"),
         TurnResult::Cancelled => panic!("expected Completed, got Cancelled"),
     }
@@ -1835,7 +1836,7 @@ async fn crash_fails_active_turn_once_then_restarts_and_loads_session() {
         crash.is_err(),
         "crash prompt should fail, but completed as {}",
         match &crash {
-            Ok(TurnResult::Completed(text)) => format!("Completed({text})"),
+            Ok(TurnResult::Completed(reply)) => format!("Completed({})", reply.text),
             Ok(TurnResult::Partial(text)) => format!("Partial({text})"),
             Ok(TurnResult::Cancelled) => "Cancelled".to_string(),
             Err(error) => format!("Err({error})"),
@@ -2208,12 +2209,38 @@ async fn tool_boundaries_preserve_media_and_chunk_identity() {
     let (pool, _) = start_pool(&scenario).await;
     let worker = worker_of(&pool);
     let chat = chat_key("media");
-    let reply = completed(prompt(&worker, &chat, "tool-media").await.unwrap());
-    let (text, files) = acpclaw::media::extract(&reply, &scenario.home);
+    let turn = |text| {
+        let (worker, chat) = (&worker, &chat);
+        async move {
+            match prompt(worker, chat, text).await.unwrap() {
+                TurnResult::Completed(reply) => reply,
+                _ => panic!("{text} did not complete"),
+            }
+        }
+    };
+    // A tail with only a file is not a conclusion on its own.
+    let reply = turn("tool-media").await;
+    assert_eq!(reply.conclusion(), reply.text);
+    let (text, files) = acpclaw::media::extract(&reply.text, &scenario.home);
     assert_eq!(text, "chart ready.");
     assert_eq!(files.len(), 1);
-    let reply = completed(prompt(&worker, &chat, "message-parts").await.unwrap());
-    assert_eq!(reply, "hello\nworld");
+    // The call landed inside "hello", which must stay in one piece.
+    let reply = turn("message-parts").await;
+    assert_eq!(reply.text, "hello\nworld");
+    assert_eq!(reply.conclusion(), "world");
+
+    let reply = turn("tool-steps").await;
+    assert_eq!(reply.conclusion().trim(), "All \ndone.");
+    let history: String = std::fs::read_dir(scenario.home.join("conversations"))
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    for step in ["Checking the config.", "Tests failed, fixing.", "done."] {
+        assert!(
+            reply.text.contains(step) && history.contains(step),
+            "{step}"
+        );
+    }
     pool.shutdown().await.unwrap();
 }
 

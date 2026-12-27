@@ -47,7 +47,10 @@ privileges of the service account and has its own working directory.
 5. A worker registers a collector before sending `session/prompt`.
    Only live agent text chunks contribute to the final answer. Message
    IDs and tool boundaries keep distinct replies and `MEDIA:` directives
-   on separate lines. The transcript precedes scheduled silence
+   on separate lines. New tool calls also mark steps. With the default
+   `reply_mode = "final"` the router sends the text after the last step
+   and keeps the rest in memory for `/full`, one reply per chat for up to
+   32 chats. The transcript precedes scheduled silence
    detection, gateway notices, attachment extraction and formatting.
    A limit with partial output adds the stop reason, counts as session
    use and bypasses both silence detection and attachment extraction.
