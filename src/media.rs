@@ -102,16 +102,31 @@ impl MediaPath {
     }
 }
 
+fn directive(line: &str) -> Option<&str> {
+    line.trim()
+        .strip_prefix("MEDIA:")
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+}
+
+pub(crate) fn body_len(text: &str) -> usize {
+    if !text.contains("MEDIA:") {
+        return text.trim().chars().count();
+    }
+    text.lines()
+        .filter(|line| directive(line).is_none())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .chars()
+        .count()
+}
+
 pub fn extract(text: &str, home: &Path) -> (String, Vec<MediaPath>) {
     let mut paths = Vec::new();
     let mut lines = Vec::new();
     for line in text.lines() {
-        if let Some(path) = line
-            .trim()
-            .strip_prefix("MEDIA:")
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
+        if let Some(path) = directive(line) {
             paths.push(MediaPath::new(home, path));
         } else {
             lines.push(line);
@@ -123,7 +138,7 @@ pub fn extract(text: &str, home: &Path) -> (String, Vec<MediaPath>) {
     (lines.join("\n").trim().into(), paths)
 }
 
-fn sanitize(filename: &str) -> String {
+pub(crate) fn sanitize(filename: &str) -> String {
     let mut name = String::new();
     for c in filename
         .rsplit(['/', '\\'])
@@ -370,7 +385,21 @@ pub(crate) enum MediaKind {
     File,
 }
 
+/// Only this stage is known to precede any channel request.
+#[derive(Debug)]
+pub(crate) struct LocalRead;
+
+impl std::fmt::Display for LocalRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot read local media")
+    }
+}
+
 pub(crate) async fn read(request: &MediaPath) -> Result<Upload> {
+    read_file(request).await.context(LocalRead)
+}
+
+async fn read_file(request: &MediaPath) -> Result<Upload> {
     let path = &request.path;
     let name = path
         .file_name()

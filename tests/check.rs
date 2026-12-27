@@ -550,6 +550,7 @@ fn cli_version_matches_change_notes_and_example_covers_opt_in_settings() {
         if scheduling
             || [
                 "timezone",
+                "reply_mode",
                 "inbox_retention_days",
                 "save_memory_on_new",
                 "tools",

@@ -684,9 +684,20 @@ impl SessionScope {
     }
 }
 
+/// How much of a turn's text reaches the chat. Transcripts keep all of it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyMode {
+    #[default]
+    Final,
+    All,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    #[serde(default)]
+    pub reply_mode: ReplyMode,
     #[serde(default)]
     pub tools: bool,
     #[serde(default)]
@@ -930,6 +941,7 @@ mod tests {
             state_dir: dir.join("state"),
             default_agent: Some("personal".into()),
             agents: vec![AgentConfig {
+                reply_mode: Default::default(),
                 tools: false,
                 save_memory_on_new: false,
                 inbox_retention_days: 0,
@@ -1136,6 +1148,7 @@ mod tests {
         assert!(!cfg.agents[0].tools);
         assert!(!cfg.agents[0].save_memory_on_new);
         assert_eq!(cfg.agents[0].inbox_retention_days, 0);
+        assert_eq!(cfg.agents[0].reply_mode, ReplyMode::Final);
     }
 
     #[test]

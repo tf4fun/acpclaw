@@ -155,6 +155,13 @@ files or requests silence. Scheduled runs deliver it and still count as failed.
 
 ## Reply formatting
 
+By default the chat receives only what the agent writes after its last tool
+call, plus files from every step. If the last step has no text, the latest
+step with text is used. Send `/full` for the most recent shortened reply
+even without a hint. The hint appears only when a single omitted step has
+more text than the answer, excluding file directives and outer whitespace. Set
+`reply_mode = "all"` per agent to always send every step.
+
 Set `markdown_mode` independently in `[channels.weixin]` and `[channels.qqbot]`.
 `"strip"` (default) renders Markdown as plain text, preserving fenced code.
 `"raw"` sends the original Markdown as text. QQ also supports `"native"`
@@ -199,10 +206,11 @@ MEDIA:exports/data.csv
 
 Relative paths start at the agent's `home_dir`. The chat receives the
 remaining text first, followed by native attachments in order. A reply
-can consist solely of directives. Absolute paths must stay inside `home_dir`. Parent traversal,
-symlinks and multiply-linked files are rejected at upload time. Copy external
-reports into the workspace first. This guards attachment delivery only; it
-is not a sandbox for the underlying agent.
+can consist solely of directives. Absolute paths must stay inside `home_dir`.
+Parent traversal, symlinks and multiply-linked files are rejected at upload
+time. Copy external reports into the workspace first. The gateway tries
+each file once and lists skipped or unconfirmed files by name at the end.
+These limits apply to attachment delivery. The agent runs with its own OS permissions.
 
 Weixin uses `https://novac2c.cdn.weixin.qq.com/c2c` by default. To override
 it, set `cdn_base_url` under `[channels.weixin]`.
@@ -250,6 +258,7 @@ routing checks. Both work while the agent is busy and never reach the model.
 | `/whoami` | In a DM, return only your sender ID for this channel, even in `shared` mode. Groups receive a prompt to use a DM, with no IDs. |
 | `/new` | Wait for earlier turns, then create and save a fresh session. |
 | `/stop` | Request cancellation of the active turn, keeping queued turns. |
+| `/full` | Show the latest shortened reply in this chat in full. Kept in memory until a newer one or a restart. |
 | `/status` | Show worker and channel state, turn duration, queue depth and available ACP plan and token usage. |
 | `/model` | Show the current model and IDs advertised by the ACP model selector. |
 | `/model <id>` | Queue a switch to an advertised ID. The override survives `/new` and restarts while the agent offers that ID. |

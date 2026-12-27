@@ -228,7 +228,8 @@ struct ActivePrompt {
     previews: super::preview::Previews,
     message_id: Option<agent_client_protocol::schema::v1::MessageId>,
     after_tool: bool,
-    text: Arc<Mutex<String>>,
+    new_step: bool,
+    text: Arc<Mutex<super::Reply>>,
     context: super::PromptContext,
     end: CancellationToken,
 }
@@ -684,7 +685,13 @@ impl Supervisor {
         if turn.finish().is_err() {
             return Ok(TurnResult::Cancelled);
         }
-        if let Ok(TurnResult::Completed(reply) | TurnResult::Partial(reply)) = &result {
+        // Keep the whole turn on record even if the chat only gets its conclusion.
+        let transcript = match &result {
+            Ok(TurnResult::Completed(reply)) => Some(&reply.text),
+            Ok(TurnResult::Partial(text)) => Some(text),
+            _ => None,
+        };
+        if let Some(reply) = transcript {
             if let Ok(Some(mut record)) = self.shared.session_record(&turn.chat)
                 && (record.empty || self.shared.lock_inner().slot(&turn.chat).unsaved.is_some())
             {
@@ -722,7 +729,7 @@ impl Supervisor {
         // Register the collector by session before `session/prompt` so
         // chunks streamed while the request is pending are captured in
         // order, and only live agent text chunks are appended.
-        let collector = Arc::new(Mutex::new(String::new()));
+        let collector = Arc::new(Mutex::new(super::Reply::default()));
         let (inject, images_supported) = {
             let mut inner = self.shared.lock_inner();
             (inner.slot(chat).memory_pending, inner.images_supported)
@@ -798,6 +805,7 @@ impl Supervisor {
                     previews: Default::default(),
                     message_id: None,
                     after_tool: false,
+                    new_step: false,
                     text: collector.clone(),
                     context,
                     end,
@@ -863,6 +871,7 @@ impl Supervisor {
             StopReason::Refusal => ("refusal，agent 拒绝继续，本轮不会进入下轮上下文", false),
             _ => ("未知的停止原因", false),
         };
+        let reply = reply.text;
         if saving_memory || reply.trim().is_empty() || (scheduled && !limited) {
             bail!("agent 未完成本轮（{reason}）");
         }
@@ -1169,6 +1178,7 @@ fn record_session_notification(
         }
         SessionUpdate::ToolCall(call) => {
             active.after_tool = true;
+            active.new_step = true;
             active.previews.update(call.into());
         }
         SessionUpdate::ToolCallUpdate(update) => {
@@ -1182,21 +1192,20 @@ fn record_session_notification(
             if text.text.is_empty() {
                 return;
             }
-            let boundary = match (&active.message_id, &chunk.message_id) {
-                (Some(previous), Some(current)) => previous != current,
-                _ => active.after_tool,
+            let (boundary, same) = match (&active.message_id, &chunk.message_id) {
+                (Some(previous), Some(current)) => (previous != current, previous == current),
+                _ => (active.after_tool, false),
             };
+            // Only a new call ends a step. Background progress, or a call
+            // landing inside one message, must not cut a sentence in half.
+            let step = !same && std::mem::take(&mut active.new_step);
             active.message_id = chunk.message_id;
             active.after_tool = false;
-            let mut buffer = active.text.lock().unwrap_or_else(|e| e.into_inner());
-            if boundary
-                && !buffer.is_empty()
-                && !buffer.ends_with('\n')
-                && !text.text.starts_with('\n')
-            {
-                buffer.push('\n');
-            }
-            buffer.push_str(&text.text);
+            active
+                .text
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(&text.text, boundary, step);
         }
         _ => {}
     }

@@ -92,6 +92,7 @@ const HELP: &str = "/help 查看命令
 /whoami 私聊查看自己的发送者 ID
 /status 查看通道、回合时长、排队数，以及可用的计划和用量
 /stop 停止当前请求，保留排队消息
+/full 查看最近一条省略了过程输出的回复全文
 /new 排队开启新会话，按配置先保存记忆（可用 /stop 跳过保存）
 /model 查看当前和可用模型
 /model <id> 排队切换模型
@@ -120,6 +121,7 @@ pub fn parse_command(text: &str) -> Option<SlashCommand> {
         "/stop" => Some(SlashCommand::Stop),
         "/status" => Some(SlashCommand::Status),
         "/jobs" => Some(SlashCommand::Jobs),
+        "/full" => Some(SlashCommand::Full),
         "/model" => Some(SlashCommand::Model(None)),
         other => match other.split_once(char::is_whitespace) {
             Some(("/model", id)) => Some(SlashCommand::Model(Some(id.trim().into()))),
@@ -276,6 +278,7 @@ struct RouterShared {
     reminders: mpsc::Sender<reminders::Request>,
     wx_replies: local::Replies,
     qq_replies: local::Replies,
+    full_replies: local::FullReplies,
     approvals: Arc<approvals::Pending>,
     statuses: Vec<Arc<scheduler::Status>>,
     config: Arc<Config>,
@@ -379,47 +382,53 @@ async fn deliver(
     sequence: &AtomicUsize,
     shutdown: &CancellationToken,
 ) -> bool {
-    enum Part<'a> {
-        Text(&'a str),
-        Media(crate::media::MediaPath),
-    }
-    let text = channel.format_text(text);
-    let parts = chunks(&text, channel.max_chars())
-        .into_iter()
-        .map(Part::Text)
-        .chain(paths.into_iter().map(Part::Media));
-    for part in parts {
-        if shutdown.is_cancelled() {
-            return false;
-        }
-        let reply_context = reply_context(base, chat, sequence.fetch_add(1, Ordering::SeqCst));
-        let send = match part {
-            Part::Text(chunk) => channel.send_chunk(OutboundMessage {
+    let send_text = async |text: &str| {
+        let text = channel.format_text(text);
+        for chunk in chunks(&text, channel.max_chars()) {
+            let send = channel.send_chunk(OutboundMessage {
                 chat: chat.clone(),
                 text: chunk.to_string(),
-                reply_context,
-            }),
-            Part::Media(path) => channel.send_media(chat.clone(), reply_context, path),
-        };
-        let result = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => None,
-            result = send => Some(result),
-        };
-        let Some(result) = result else {
+                reply_context: reply_context(base, chat, sequence.fetch_add(1, Ordering::SeqCst)),
+            });
+            match shutdown.run_until_cancelled(send).await {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    tracing::warn!(channel=?channel.kind(), %error, "failed to deliver reply; dropping remaining chunks");
+                    return false;
+                }
+                None => return false,
+            }
+        }
+        true
+    };
+    if !send_text(text).await {
+        return false;
+    }
+    let mut warnings = Vec::new();
+    for path in paths {
+        let name = crate::media::sanitize(&path.path.to_string_lossy());
+        let slot = sequence.fetch_add(1, Ordering::SeqCst);
+        let send = channel.send_media(chat.clone(), reply_context(base, chat, slot), path);
+        let Some(result) = shutdown.run_until_cancelled(send).await else {
             return false;
         };
         if let Err(error) = result {
-            tracing::warn!(
-                channel = ?channel.kind(),
-                chat_id = %chat.chat_id,
-                error = %error,
-                "failed to deliver reply; dropping remaining chunks"
-            );
-            return false;
+            tracing::warn!(channel=?channel.kind(), %error, "attachment delivery failed");
+            if error.is::<crate::media::LocalRead>() {
+                // Reuse only an unsent slot, never a late tool receipt's number.
+                let _ =
+                    sequence.compare_exchange(slot + 1, slot, Ordering::SeqCst, Ordering::SeqCst);
+                warnings.push(format!("附件未发送：{name}"));
+            } else {
+                warnings.push(format!("无法确认附件是否送达：{name}"));
+            }
         }
     }
-    true
+    if warnings.is_empty() {
+        return true;
+    }
+    send_text(&warnings.join("\n")).await;
+    false
 }
 
 async fn typing(job: &Job, active: bool) {
@@ -578,7 +587,7 @@ async fn execute_job(
             let _order = shared.replies(chat.channel).reserve(&chat).await;
             let (reply, partial) = match result {
                 Ok(TurnResult::Completed(reply)) => (reply, false),
-                Ok(TurnResult::Partial(reply)) => (reply, true),
+                Ok(TurnResult::Partial(reply)) => (reply.into(), true),
                 Ok(TurnResult::Cancelled) => {
                     // The `/stop` acknowledgement is the response for a
                     // cancelled turn; queued jobs proceed normally.
@@ -597,14 +606,28 @@ async fn execute_job(
                     return "failed";
                 }
             };
-            if !partial && job.schedule.is_some() && scheduler::silent(&reply) {
+            if !partial && job.schedule.is_some() && scheduler::silent(&reply.text) {
                 return "silent";
             }
             let (mut text, paths) = if partial {
-                (reply.clone(), Vec::new())
+                (reply.text.clone(), Vec::new())
             } else {
-                crate::media::extract(&reply, &agent.home_dir)
+                crate::media::extract(&reply.text, &agent.home_dir)
             };
+            // Files from every step are still sent. A cut-off reply may have
+            // no conclusion yet, so it stays whole.
+            if !partial && agent.reply_mode == crate::config::ReplyMode::Final {
+                let (conclusion, hint) = reply.conclusion_with_hint();
+                let (last, _) = crate::media::extract(conclusion, &agent.home_dir);
+                if last.trim() != text.trim() {
+                    shared
+                        .full_replies
+                        .save(&chat, std::mem::replace(&mut text, last.trim().into()));
+                    if hint {
+                        text.push_str("\n（已省略过程输出，发送 /full 查看全文）");
+                    }
+                }
+            }
             if text.trim().is_empty() && paths.is_empty() {
                 text = "agent 未返回文本。请先确认操作结果，避免重复执行。".into();
             }
@@ -622,7 +645,7 @@ async fn execute_job(
                         chat,
                         peer,
                         &text,
-                        &reply,
+                        &reply.text,
                     )
                     .await;
                 }
@@ -1013,6 +1036,18 @@ async fn handle_message(
             shared.local_reply(joinset, &message, shutdown, text);
             return;
         }
+        Some(SlashCommand::Full) => {
+            let state = shared.clone();
+            let stop = shutdown.clone();
+            let chat = message.chat;
+            shared.replies(chat.channel).spawn(&chat.clone(), joinset, shutdown, async move {
+                let text = state.full_replies.get(&chat).unwrap_or_else(|| {
+                    "没有可查看的全文。这里只保留最近一条省略过内容的回复，重启后清空，更早的请查看 conversations 目录。".into()
+                });
+                deliver_text(&channel, &chat, &base, &text, &stop).await
+            });
+            return;
+        }
         Some(SlashCommand::Jobs) => {
             let lines: Vec<_> = shared
                 .config
@@ -1192,6 +1227,7 @@ pub fn build(
             reminders,
             wx_replies: Default::default(),
             qq_replies: Default::default(),
+            full_replies: Default::default(),
             approvals: Arc::default(),
             statuses: config.schedules.iter().map(|_| Arc::default()).collect(),
             config,

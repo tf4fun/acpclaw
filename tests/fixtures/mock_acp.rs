@@ -403,6 +403,22 @@ impl Mock {
             self.send_prompt_response(prompt_id_raw, "end_turn");
             return;
         }
+        if text == "tool-steps" {
+            let call = |id: &str, kind: &str| format!(
+                r#"{{"sessionUpdate":"{kind}","toolCallId":"{id}","title":"Run","status":"in_progress"}}"#
+            );
+            self.send_agent_chunk(session_id, "Checking the config.");
+            self.send_update(session_id, &call("one", "tool_call"));
+            self.send_agent_chunk(session_id, "MEDIA:log.txt\nTests failed, fixing.");
+            self.send_update(session_id, &call("two", "tool_call"));
+            self.send_agent_chunk(session_id, "\n\n");
+            self.send_agent_chunk(session_id, "All ");
+            // Progress from an earlier call is not a new step.
+            self.send_update(session_id, &call("one", "tool_call_update"));
+            self.send_agent_chunk(session_id, "done.");
+            self.send_prompt_response(prompt_id_raw, "end_turn");
+            return;
+        }
         if text.contains("crash") {
             self.send_agent_chunk(session_id, "partial-before-crash");
             self.log(&format!("CRASHING pid={}", self.pid));

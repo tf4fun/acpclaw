@@ -70,6 +70,7 @@ pub enum SlashCommand {
     Whoami,
     Model(Option<String>),
     Jobs,
+    Full,
     New,
     Stop,
     Status,

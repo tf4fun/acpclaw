@@ -92,17 +92,21 @@ async fn update<T: Send + 'static>(
     .await?
 }
 
-async fn save(dir: &Path, key: Key, text: &str, media: bool) -> Result<()> {
-    let mut text = text.to_owned();
-    if text.len() > MAX_TEXT {
+pub(super) fn clip(text: &mut String, max: usize) {
+    if text.len() > max {
         let suffix = "\n（已截断）";
-        let mut end = MAX_TEXT - suffix.len();
+        let mut end = max - suffix.len();
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         text.truncate(end);
         text.push_str(suffix);
     }
+}
+
+async fn save(dir: &Path, key: Key, text: &str, media: bool) -> Result<()> {
+    let mut text = text.to_owned();
+    clip(&mut text, MAX_TEXT);
     update(dir, move |entries, created| {
         let entry = Entry {
             key,

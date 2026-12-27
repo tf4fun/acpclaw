@@ -9,6 +9,7 @@ home_dir = "~/agents/personal"
 command = ["opencode", "acp"]
 session_scope = "per_chat" # "shared" for one conversation across all routed chats
 permission_mode = "auto_approve" # "ask" for DM approval or "deny_all"
+# reply_mode = "final" # text after the last tool call, or "all" for every step
 # inbox_retention_days = 0 # keep all downloads, or set a positive age in days
 # save_memory_on_new = false # ask the previous session to save memory on /new
 # tools = false # stdio MCP schedule and send_file for trusted users

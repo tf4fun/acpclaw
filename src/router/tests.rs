@@ -152,6 +152,7 @@ fn inbound(
 
 fn agent(name: &str, routes: Vec<crate::config::Route>) -> AgentConfig {
     AgentConfig {
+        reply_mode: Default::default(),
         tools: false,
         save_memory_on_new: false,
         inbox_retention_days: 0,
@@ -286,6 +287,8 @@ fn parse_command_matches_exact_trimmed_commands_only() {
     assert_eq!(parse_command("\n/stop\t"), Some(SlashCommand::Stop));
     assert_eq!(parse_command("/status"), Some(SlashCommand::Status));
     assert_eq!(parse_command("/jobs"), Some(SlashCommand::Jobs));
+    assert_eq!(parse_command(" /full\n"), Some(SlashCommand::Full));
+    assert_eq!(parse_command("/full text"), None);
     assert_eq!(parse_command("/model "), Some(SlashCommand::Model(None)));
     assert_eq!(
         parse_command("/model\tprovider/model "),
@@ -510,19 +513,33 @@ impl ResidentWorker for FakeWorker {
                 if text == "block-then-fail" {
                     return Err(anyhow!("worker exploded"));
                 }
-                return Ok(TurnResult::Completed(format!("echo:{text}")));
+                return Ok(TurnResult::Completed(format!("echo:{text}").into()));
             }
             self.prompting.lock().unwrap().remove(&chat);
             if text == "long-text" {
-                return Ok(TurnResult::Completed("**1234567890ABCDEF**".into()));
+                return Ok(TurnResult::Completed(
+                    "**1234567890ABCDEF**".to_owned().into(),
+                ));
             }
             if let Some(path) = text
                 .strip_prefix("[Attachment saved: ")
                 .and_then(|s| s.strip_suffix(" (image/png)]"))
             {
-                return Ok(TurnResult::Completed(format!("received\nMEDIA:{path}")));
+                return Ok(TurnResult::Completed(
+                    format!("received\nMEDIA:{path}").into(),
+                ));
             }
-            Ok(TurnResult::Completed(format!("echo:{text}")))
+            if let Some(steps) = text.strip_prefix("steps:") {
+                let mut reply = crate::acp::Reply::default();
+                for step in steps.split('|') {
+                    reply.push(step, true, true);
+                }
+                return Ok(TurnResult::Completed(reply));
+            }
+            if let Some(text) = text.strip_prefix("partial:") {
+                return Ok(TurnResult::Partial(text.into()));
+            }
+            Ok(TurnResult::Completed(format!("echo:{text}").into()))
         })
     }
 
@@ -575,6 +592,7 @@ impl WorkerPool for FakePool {
 }
 
 struct FakeChannel {
+    hold: Mutex<Option<(CancellationToken, CancellationToken)>>,
     media: Mutex<Vec<(PathBuf, ReplyContext)>>,
     typing: Mutex<Vec<bool>>,
     kind: ChannelKind,
@@ -588,6 +606,7 @@ struct FakeChannel {
 impl FakeChannel {
     fn new(kind: ChannelKind, max: usize) -> Arc<Self> {
         Arc::new(Self {
+            hold: Default::default(),
             media: Default::default(),
             typing: Default::default(),
             kind,
@@ -638,8 +657,14 @@ impl Channel for FakeChannel {
         context: ReplyContext,
         path: crate::media::MediaPath,
     ) -> BoxFuture<'_, Result<()>> {
-        self.media.lock().unwrap().push((path.path, context));
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let file = crate::media::read(&path).await?;
+            self.media.lock().unwrap().push((path.path, context));
+            if file.name == "unknown.bin" {
+                bail!("mock lost receipt");
+            }
+            Ok(())
+        })
     }
     fn send_typing<'a>(
         &'a self,
@@ -671,6 +696,11 @@ impl Channel for FakeChannel {
     fn send_chunk(&self, message: OutboundMessage) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            let hold = self.hold.lock().unwrap().take();
+            if let Some((started, resume)) = hold {
+                started.cancel();
+                resume.cancelled().await;
+            }
             if attempt == self.fail_at.load(Ordering::SeqCst) {
                 return Err(anyhow!("chunk failed"));
             }
@@ -2342,6 +2372,205 @@ async fn shutdown_joins_tasks_blocked_in_a_prompt() {
     wait_until(|| worker.started_texts().len() == 1).await;
     // Cancellation must abandon the blocked prompt and join the task.
     finish_router(token, handle).await;
+}
+
+#[tokio::test]
+async fn replies_keep_the_conclusion_and_full_returns_the_rest() {
+    const HINT: &str = "\n（已省略过程输出，发送 /full 查看全文）";
+    let kind = ChannelKind::Weixin;
+    let worker = FakeWorker::new(false);
+    let channel = FakeChannel::new(kind, 4000);
+    let (tx, token, handle) = spawn_default(&worker, &channel);
+    let mut sent = 0;
+    for (peer, text, expected) in [
+        ("a", "/full", "没有可查看的全文".to_owned()),
+        // Nothing was left out, so there is no hint.
+        ("a", "steps:only", "only".into()),
+        // Compare each skipped part, not their total, using trimmed Unicode length.
+        ("a", "steps:look|fix|done", "done".into()),
+        ("a", "/full", "look\nfix\ndone".into()),
+        ("a", "steps:  甲乙丙  |done", "done".into()),
+        ("a", "steps:one|second|done", format!("done{HINT}")),
+        // A tail without words falls back to the last step that has some.
+        ("a", "steps:look|answer| \n", "answer".into()),
+        // Another chat cannot read it, and plain replies do not replace it.
+        ("b", "/full", "没有可查看的全文".into()),
+        ("a", "plain", "echo:plain".into()),
+        ("a", "/full", "look\nanswer".into()),
+        // Cut off before a conclusion: keep everything.
+        ("a", "partial:look\nfix", "look\nfix".into()),
+    ] {
+        sent += 1;
+        send_dm(&tx, kind, peer, &format!("m{sent}"), text).await;
+        wait_until(|| channel.texts().len() == sent).await;
+        let reply = channel.texts().pop().unwrap();
+        if expected.starts_with("没有") {
+            assert!(reply.starts_with(&expected), "{text}: {reply}");
+        } else {
+            assert_eq!(reply.trim(), expected, "{text}");
+        }
+    }
+    finish_router(token, handle).await;
+
+    let mut config = router_config();
+    config.agents[0].reply_mode = crate::config::ReplyMode::All;
+    let channel = FakeChannel::new(kind, 4000);
+    let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![channel.clone()]);
+    send_dm(&tx, kind, "a", "m1", "steps:look|fix|done").await;
+    wait_until(|| channel.texts() == ["look\nfix\ndone"]).await;
+    finish_router(token, handle).await;
+}
+
+#[tokio::test]
+async fn files_from_earlier_steps_are_sent_with_the_conclusion() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("chart.png"), "png").unwrap();
+    let mut config = router_config();
+    config.agents[0].home_dir = home.path().into();
+    let worker = FakeWorker::new(false);
+    let channel = FakeChannel::new(ChannelKind::Weixin, 4000);
+    let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![channel.clone()]);
+    let text = "steps:draw\nMEDIA:chart.png|done";
+    send_dm(&tx, ChannelKind::Weixin, "a", "m1", text).await;
+    wait_until(|| !channel.media.lock().unwrap().is_empty()).await;
+    let texts = channel.texts().join("\n");
+    assert_eq!(texts, "done");
+    send_dm(&tx, ChannelKind::Weixin, "a", "m2", "/full").await;
+    wait_until(|| channel.texts().iter().any(|t| t == "draw\ndone")).await;
+    finish_router(token, handle).await;
+}
+
+#[tokio::test]
+async fn full_reads_the_shortened_reply_ahead_of_it_in_delivery_order() {
+    let kind = ChannelKind::Weixin;
+    let worker = FakeWorker::new(false);
+    let channel = FakeChannel::new(kind, 4000);
+    let (started, resume) = (CancellationToken::new(), CancellationToken::new());
+    *channel.hold.lock().unwrap() = Some((started.clone(), resume.clone()));
+    let (tx, token, handle) = spawn_default(&worker, &channel);
+    send_dm(&tx, kind, "a", "1", "/whoami").await;
+    tokio::time::timeout(Duration::from_secs(2), started.cancelled())
+        .await
+        .unwrap();
+    send_dm(&tx, kind, "a", "2", "steps:before|done").await;
+    wait_until(|| !worker.started_texts().is_empty()).await;
+    send_dm(&tx, kind, "a", "3", "/full").await;
+    send_dm(&tx, kind, "b", "4", "/whoami").await;
+    wait_until(|| !channel.texts_for_chat("b").is_empty()).await;
+    resume.cancel();
+    wait_until(|| channel.texts_for_chat("a").len() == 3).await;
+    let replies = channel.texts_for_chat("a");
+    assert_eq!(replies[2], "before\ndone");
+    finish_router(token, handle).await;
+}
+
+#[tokio::test]
+async fn media_failures_skip_only_local_files_and_count_qq_warning() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("ok.png"), "png").unwrap();
+    std::fs::create_dir(home.path().join("dir")).unwrap();
+    std::fs::File::create(home.path().join("large.txt"))
+        .unwrap()
+        .set_len(26 * 1024 * 1024)
+        .unwrap();
+    let kind = ChannelKind::Qqbot;
+    let ch = FakeChannel::new(kind, 4000);
+    let channel: Arc<dyn Channel> = ch.clone();
+    let msg = dm(kind, "a", "id", "prompt");
+    let base = reply_base_for(&msg);
+    let seq = AtomicUsize::new(1);
+    let (text, paths) = crate::media::extract(
+        "done\nMEDIA:dir/no\u{202e} file\nMEDIA:../outside.pdf\nMEDIA:large.txt\nMEDIA:dir\nMEDIA:ok.png",
+        home.path(),
+    );
+    assert!(
+        !deliver(
+            &channel,
+            &msg.chat,
+            &base,
+            &text,
+            paths,
+            &seq,
+            &CancellationToken::new()
+        )
+        .await
+    );
+    let files = ch.media.lock().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0, home.path().join("ok.png"));
+    assert!(matches!(files[0].1, ReplyContext::Qqbot { msg_seq: 3, .. }));
+    let sent = ch.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    let notice = &sent[1].text;
+    for name in ["未发送", "no", "file", "outside.pdf", "large.txt", "dir"] {
+        assert!(notice.contains(name), "{notice}");
+    }
+    assert!(!notice.contains(['/', '\\', '\u{202e}']) && !notice.contains("ok.png"));
+    assert!(matches!(
+        sent[1].reply_context,
+        ReplyContext::Qqbot { msg_seq: 4, .. }
+    ));
+    assert_eq!(seq.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn media_unknown_receipt_is_not_retried_and_last_only_recovers_text() {
+    let home = tempfile::tempdir().unwrap();
+    for name in ["unknown.bin", "ok.png"] {
+        std::fs::write(home.path().join(name), "bytes").unwrap();
+    }
+    let mut config = router_config();
+    config.agents[0].home_dir = home.path().into();
+    config.state_dir = home.path().join("state");
+    std::fs::create_dir(&config.state_dir).unwrap();
+    let worker = FakeWorker::new(false);
+    let ch = FakeChannel::new(ChannelKind::Weixin, 4000);
+    let (tx, token, handle) = spawn_router(config, pool_with(&worker), vec![ch.clone()]);
+    send_dm(
+        &tx,
+        ch.kind(),
+        "me",
+        "1",
+        "steps:checking|result\nMEDIA:unknown.bin\nMEDIA:ok.png",
+    )
+    .await;
+    send_dm(&tx, ch.kind(), "me", "2", "/model").await;
+    wait_until(|| ch.any_text_containing("current model:") || ch.any_text_containing("error:"))
+        .await;
+    let replies = ch.texts();
+    assert!(
+        replies
+            .iter()
+            .any(|s| s.contains("无法确认") && s.contains("unknown.bin") && !s.contains("未发送")),
+        "{replies:?}"
+    );
+    send_dm(&tx, ch.kind(), "me", "3", "/last").await;
+    wait_until(|| ch.any_text_containing("补领")).await;
+    let last = ch.texts().pop().unwrap();
+    assert!(
+        last.contains("result")
+            && last.contains("附件")
+            && !last.contains("unknown.bin")
+            && !last.contains("checking"),
+        "{last}"
+    );
+    assert_eq!(ch.media.lock().unwrap().len(), 2);
+    finish_router(token, handle).await;
+}
+
+#[test]
+fn full_replies_are_bounded_and_keep_the_newest() {
+    let saved = local::FullReplies::default();
+    let key = |n: usize| chat(ChannelKind::Weixin, ChatType::Dm, &n.to_string());
+    for n in 0..40 {
+        saved.save(&key(n), format!("{n}"));
+    }
+    assert!(saved.get(&key(7)).is_none());
+    assert_eq!(saved.get(&key(8)).as_deref(), Some("8"));
+    saved.save(&key(8), "长".repeat(64 * 1024));
+    let text = saved.get(&key(8)).unwrap();
+    assert!(text.len() <= 64 * 1024 && text.ends_with("（已截断）"));
+    assert!(saved.get(&key(9)).is_some());
 }
 
 #[tokio::test]

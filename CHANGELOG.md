@@ -1,4 +1,17 @@
-# 0.5.0 (unreleased)
+# 0.5.1 (unreleased)
+
+- By default chats get the last step with text after a tool call. A hint
+  appears when an omitted step has more text than the final answer.
+  Files from every step are still sent. Replies cut
+  off by an output or request limit stay whole, and transcripts and
+  `/recall` keep every step.
+- New `/full` command shows the latest shortened reply in this chat in full.
+- Failed attachments no longer prevent later files from being sent. The
+  reply lists skipped files separately from those with uncertain delivery.
+- New `[[agents]].reply_mode`. `"final"` is the default. Set `"all"` to
+  restore the 0.5.0 behavior. Remove the key before returning to 0.5.0.
+
+# 0.5.0 (2026-12-27)
 
 ## Upgrade notes
 
