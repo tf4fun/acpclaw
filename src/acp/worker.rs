@@ -18,7 +18,7 @@ use agent_client_protocol::schema::v1::{
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
     SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, StopReason, TextContent,
+    SetSessionConfigOptionRequest, StopReason, TextContent, ToolCallUpdate,
 };
 use agent_client_protocol::{Agent, Client, ConnectionTo, Dispatch, Error as SdkError};
 use anyhow::{Context, Result, bail};
@@ -31,8 +31,8 @@ use super::{
     ModelInfo, ResidentWorker, TurnCancelled, TurnResult, WorkerPhase, WorkerPool, WorkerStatus,
 };
 use crate::config::{AgentConfig, PermissionMode};
-use crate::state::{SessionRecord, StateStore};
-use crate::types::{ChatKey, TurnKey};
+use crate::state::{PreviousSession, SessionPreview, SessionRecord, StateStore};
+use crate::types::{ChatKey, ChatType, TurnKey};
 
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -232,6 +232,21 @@ struct ActivePrompt {
     text: Arc<Mutex<super::Reply>>,
     context: super::PromptContext,
     end: CancellationToken,
+}
+
+impl ActivePrompt {
+    fn tool(&mut self, update: ToolCallUpdate, initial: bool) {
+        self.after_tool = true;
+        self.new_step |= initial;
+        if let Some(observe) = &mut self.context.progress {
+            observe(
+                &update.tool_call_id,
+                initial.then(|| update.fields.kind.unwrap_or_default()),
+                update.fields.status,
+            );
+        }
+        self.previews.update(update);
+    }
 }
 
 impl Drop for ActivePrompt {
@@ -441,16 +456,26 @@ struct Supervisor {
     shared: Arc<Shared>,
 }
 
+enum SessionStart {
+    Current,
+    New,
+    Resume(PreviousSession),
+}
+
 impl Supervisor {
+    fn check_running(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.shared.shutdown.is_cancelled(),
+            "agent `{}` worker is shutting down",
+            self.shared.config.name
+        );
+        Ok(())
+    }
+
     async fn begin_turn(&self, chat: ChatKey) -> Result<Turn<'_>> {
         let chat = self.shared.config.session_scope.key(chat);
         let guard = self.shared.chat_lock(&chat).lock_owned().await;
-        if self.shared.shutdown.is_cancelled() {
-            bail!(
-                "agent `{}` worker is shutting down",
-                self.shared.config.name
-            );
-        }
+        self.check_running()?;
         let stop = CancellationToken::new();
         self.shared.lock_inner().slot(&chat).stop = Some(stop.clone());
         Ok(Turn {
@@ -463,12 +488,7 @@ impl Supervisor {
 
     async fn wait_ready(&self) -> Result<(ConnectionTo<Agent>, u64, bool)> {
         loop {
-            if self.shared.shutdown.is_cancelled() {
-                bail!(
-                    "agent `{}` worker is shutting down",
-                    self.shared.config.name
-                );
-            }
+            self.check_running()?;
             let notified = self.shared.ready.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
@@ -480,16 +500,8 @@ impl Supervisor {
                     return Ok((connection.clone(), inner.generation, inner.load_supported));
                 }
             }
-            tokio::select! {
-                biased;
-                _ = self.shared.shutdown.cancelled() => {
-                    bail!(
-                        "agent `{}` worker is shutting down",
-                        self.shared.config.name
-                    );
-                }
-                _ = notified => {}
-            }
+            // Both wakeups recheck shutdown before accepting a connection.
+            let _ = self.shared.shutdown.run_until_cancelled(notified).await;
         }
     }
 
@@ -499,19 +511,16 @@ impl Supervisor {
         persisted: Option<SessionId>,
         key: &TurnKey,
         tools: &mut Option<crate::mcp::Session>,
+        strict: bool,
     ) -> Result<(SessionId, Option<Vec<SessionConfigOption>>, bool)> {
         if let Some(session_id) = persisted {
             let request = LoadSessionRequest::new(session_id.clone(), self.shared.cwd.clone())
                 .mcp_servers(tools.iter().map(crate::mcp::Session::server).collect());
             match connection.send_request(request).block_task().await {
                 Ok(response) => return Ok((session_id, response.config_options, false)),
+                Err(error) if strict => bail!("session/load failed: {error}"),
                 Err(error) => {
-                    if self.shared.shutdown.is_cancelled() {
-                        bail!(
-                            "agent `{}` worker is shutting down",
-                            self.shared.config.name
-                        );
-                    }
+                    self.check_running()?;
                     tracing::warn!(
                         agent = %self.shared.config.name,
                         %session_id,
@@ -570,45 +579,64 @@ impl Supervisor {
     async fn ensure_session(
         &self,
         turn: &Turn<'_>,
-        force_new: bool,
+        start: SessionStart,
     ) -> Result<(ConnectionTo<Agent>, SessionId, u64)> {
         let chat = &turn.chat;
         let (connection, generation, load_supported) = turn.setup(self.wait_ready()).await?;
 
-        if !force_new {
-            let existing = {
-                let inner = self.shared.lock_inner();
-                inner
-                    .sessions
-                    .get(chat)
-                    .and_then(|slot| slot.session_id.clone())
-            };
-            if let Some(session_id) = existing {
-                return Ok((connection, session_id, generation));
-            }
+        let switching = !matches!(start, SessionStart::Current);
+        if !switching
+            && let Some(session_id) = self.shared.lock_inner().slot(chat).session_id.clone()
+        {
+            return Ok((connection, session_id, generation));
         }
 
         let key = self.shared.turn_key(chat);
         let record = self.shared.session_record(chat)?;
-        let was_empty = record.as_ref().is_some_and(|r| r.empty);
-        let resuming = !force_new && record.is_some() && !was_empty;
+        let target = match start {
+            SessionStart::Resume(target) => {
+                anyhow::ensure!(load_supported, "agent no longer supports session/load");
+                Some(target)
+            }
+            _ => None,
+        };
+        let was_empty = target.is_none() && record.as_ref().is_some_and(|r| r.empty);
+        let resuming = !switching && record.is_some() && !was_empty;
         let mut override_id = record.as_ref().and_then(|r| r.model.clone());
-        let persisted = record
-            .filter(|_| !force_new && load_supported)
-            .map(|r| r.session_id);
+        let persisted = match &target {
+            Some(old) => Some(old.session_id.clone()),
+            None if !switching && load_supported => record.as_ref().map(|r| r.session_id.clone()),
+            None => None,
+        };
         let mut tools = self.shared.tools.as_ref().map(|hub| hub.issue(key.clone()));
         let (session_id, config_options, is_new) = turn
-            .setup(self.rpc_session(&connection, persisted, &key, &mut tools))
+            .setup(self.rpc_session(&connection, persisted, &key, &mut tools, target.is_some()))
             .await?;
 
         // Only discard a saved /model choice that is no longer offered.
         // Configuration errors and failed switches must still surface.
         let mut info = model_info(config_options.as_deref().unwrap_or_default());
+        // An agent can replay a stale override. Older files lack a session
+        // default, so try the same chat's known initial model as a fallback.
+        let original = target.as_ref().and_then(|t| {
+            let choices = &info.as_ref()?.choices;
+            t.initial_model
+                .iter()
+                .chain(&record.as_ref()?.initial_model)
+                .find(|id| choices.contains(id))
+        });
+        let initial_model = original
+            .cloned()
+            .or_else(|| info.as_ref().map(|m| m.current.clone()));
         let retired = override_id.take_if(|id| {
             info.as_ref()
                 .is_none_or(|selector| !selector.choices.contains(id))
         });
-        if let Some(model) = override_id.as_ref().or(self.shared.config.model.as_ref()) {
+        if let Some(model) = override_id
+            .as_ref()
+            .or(self.shared.config.model.as_ref())
+            .or(original)
+        {
             let selector = info.with_context(|| {
                 format!("agent does not advertise a model config option for `{model}`")
             })?;
@@ -617,20 +645,10 @@ impl Supervisor {
                     .await?,
             );
         }
-        // A file write can outlive a dropped future. Finish persistence
-        // and publication together. For /new this is the commit point.
-        if force_new {
+        // Commit only after load and model selection both succeeded.
+        // From here keep the chat lock through publication and persistence.
+        if switching {
             turn.finish()?;
-        }
-        if is_new || retired.is_some() {
-            self.shared
-                .remember(SessionRecord {
-                    empty: is_new || was_empty,
-                    model: override_id,
-                    key,
-                    session_id: session_id.clone(),
-                })
-                .await;
         }
 
         {
@@ -647,7 +665,7 @@ impl Supervisor {
             slot.memory_pending = is_new || was_empty;
             slot.lost_context |= resuming && is_new;
             slot.usage = None;
-            if let Some(retired) = retired {
+            if let Some(retired) = &retired {
                 let fallback = info
                     .as_ref()
                     .map_or("agent default", |m| m.current.as_str());
@@ -657,6 +675,38 @@ impl Supervisor {
                 ));
             }
             slot.model = info;
+        }
+        if is_new || target.is_some() || retired.is_some() {
+            let mut previous = Vec::new();
+            let mut preview = target.and_then(|t| t.preview);
+            if let Some(old) = record {
+                previous = old.previous;
+                previous.retain(|r| r.session_id != session_id && r.session_id != old.session_id);
+                if old.session_id == session_id {
+                    preview = old.preview;
+                } else if !old.empty && chat.chat_type == ChatType::Dm {
+                    previous.insert(
+                        0,
+                        PreviousSession {
+                            session_id: old.session_id,
+                            initial_model: old.initial_model,
+                            preview: old.preview,
+                        },
+                    );
+                }
+                previous.truncate(5);
+            }
+            self.shared
+                .remember(SessionRecord {
+                    empty: is_new || was_empty,
+                    initial_model,
+                    model: override_id,
+                    key,
+                    session_id: session_id.clone(),
+                    preview,
+                    previous,
+                })
+                .await;
         }
         Ok((connection, session_id, generation))
     }
@@ -668,8 +718,15 @@ impl Supervisor {
         context: super::PromptContext,
     ) -> Result<TurnResult> {
         let sender = context.sender.clone();
+        let title_start = context.title_start;
+        let mut sent_at = None;
         let turn = self.begin_turn(chat.clone()).await?;
-        let prompt = if context.scheduled.is_some() {
+        // Shutdown may have missed this turn while it waited for the chat lock.
+        if context.shutdown.is_cancelled() {
+            return Ok(TurnResult::Cancelled);
+        }
+        let scheduled = context.scheduled.is_some();
+        let prompt = if scheduled {
             format!(
                 "{text}\n[Scheduled run] This is an unattended run. If nothing needs the user's attention, reply only [SILENT]."
             )
@@ -677,27 +734,42 @@ impl Supervisor {
             text.clone()
         };
         let result = async {
-            let session = self.ensure_session(&turn, false).await?;
-            self.prompt_rpc(&turn, session, &prompt, context).await
+            let session = self.ensure_session(&turn, SessionStart::Current).await?;
+            self.prompt_rpc(&turn, session, &prompt, context, &mut sent_at)
+                .await
         }
         .await;
         // Keep the chat lock through the transcript write.
-        if turn.finish().is_err() {
-            return Ok(TurnResult::Cancelled);
-        }
+        let cancelled = turn.finish().is_err();
         // Keep the whole turn on record even if the chat only gets its conclusion.
         let transcript = match &result {
             Ok(TurnResult::Completed(reply)) => Some(&reply.text),
             Ok(TurnResult::Partial(text)) => Some(text),
             _ => None,
         };
-        if let Some(reply) = transcript {
-            if let Ok(Some(mut record)) = self.shared.session_record(&turn.chat)
-                && (record.empty || self.shared.lock_inner().slot(&turn.chat).unsaved.is_some())
-            {
-                record.empty = false;
-                self.shared.remember(record).await;
+        // A cancelled or timed-out prompt can already be in the agent's
+        // history. Never promote an unsent prompt or an ordinary RPC error.
+        if let Some(at) = sent_at
+            && (cancelled || transcript.is_some())
+            && let Ok(Some(mut record)) = self.shared.session_record(&turn.chat)
+            && (record.empty || self.shared.lock_inner().slot(&turn.chat).unsaved.is_some())
+        {
+            if record.empty && turn.chat.chat_type == ChatType::Dm {
+                let first = match text[title_start..].trim_start().lines().next() {
+                    _ if scheduled => "[定时任务]",
+                    Some(line) if !line.starts_with("[Attachment ") => line,
+                    _ => "[附件]",
+                };
+                let title: String = super::clean_summary(first).chars().take(40).collect();
+                record.preview = Some(SessionPreview { at, title });
             }
+            record.empty = false;
+            self.shared.remember(record).await;
+        }
+        if cancelled {
+            return Ok(TurnResult::Cancelled);
+        }
+        if let Some(reply) = transcript {
             let write = crate::memory::append_turn(
                 &self.shared.cwd,
                 &chat,
@@ -723,6 +795,7 @@ impl Supervisor {
         (connection, session_id, generation): (ConnectionTo<Agent>, SessionId, u64),
         text: &str,
         mut context: super::PromptContext,
+        sent_at: &mut Option<u64>,
     ) -> Result<TurnResult> {
         let chat = &turn.chat;
 
@@ -811,6 +884,12 @@ impl Supervisor {
                     end,
                 },
             );
+            *sent_at = Some(
+                std::time::UNIX_EPOCH
+                    .elapsed()
+                    .unwrap_or_default()
+                    .as_secs(),
+            );
             connection.send_request(request)
         };
         let response = pending.block_task();
@@ -884,7 +963,7 @@ impl Supervisor {
     }
 
     async fn save_memory(&self, turn: &Turn<'_>) -> Result<Option<SessionId>> {
-        let session = self.ensure_session(turn, false).await?;
+        let session = self.ensure_session(turn, SessionStart::Current).await?;
         if self
             .shared
             .session_record(&turn.chat)?
@@ -896,7 +975,7 @@ impl Supervisor {
         // No delivery, approval prompt, MCP lease or transcript for this turn.
         let result = self.prompt_rpc(turn,session,
             "[Save memory] Before this session ends, update memory/index.md and linked topic files with durable facts, preferences and decisions from this conversation. Skip transient details and secrets. Do not take other actions or send a message.",
-            super::PromptContext { saving_memory: true, ..Default::default() }).await?;
+            super::PromptContext { saving_memory: true, ..Default::default() }, &mut None).await?;
         if turn.stop.is_cancelled() || matches!(result, TurnResult::Cancelled) {
             bail!("memory save cancelled");
         }
@@ -944,7 +1023,7 @@ impl Supervisor {
             turn.stop = CancellationToken::new();
             self.shared.lock_inner().slot(&turn.chat).stop = Some(turn.stop.clone());
         }
-        let (_, session_id, _) = self.ensure_session(&turn, true).await?;
+        let (_, session_id, _) = self.ensure_session(&turn, SessionStart::New).await?;
         Ok(super::SessionReset {
             session_id,
             memory_failed,
@@ -954,7 +1033,7 @@ impl Supervisor {
     async fn cancel_inner(&self, chat: ChatKey) -> Result<bool> {
         // Separate control path: never waits for the per-chat prompt lock
         // or for readiness; it only marks the slot and notifies the agent.
-        let inner = self.shared.lock_inner();
+        let inner = &mut *self.shared.lock_inner();
         let Some(slot) = inner.sessions.get(&chat) else {
             return Ok(false);
         };
@@ -966,8 +1045,9 @@ impl Supervisor {
         }
         stop.cancel();
         if let (Some(connection), Some(session_id)) = (&inner.connection, &slot.session_id)
-            && let Some(prompt) = inner.collectors.get(session_id)
+            && let Some(prompt) = inner.collectors.get_mut(session_id)
         {
+            prompt.context.progress = None;
             prompt.end.cancel();
             connection
                 .send_notification(CancelNotification::new(session_id.clone()))
@@ -1014,7 +1094,8 @@ impl ResidentWorker for Supervisor {
         Box::pin(async move {
             let turn = self.begin_turn(chat).await?;
             let chat = &turn.chat;
-            let (connection, session_id, generation) = self.ensure_session(&turn, false).await?;
+            let (connection, session_id, generation) =
+                self.ensure_session(&turn, SessionStart::Current).await?;
             let info = self.shared.lock_inner().slot(chat).model.clone().context(
                 "model selection unsupported: agent does not advertise a model config option",
             )?;
@@ -1022,8 +1103,36 @@ impl ResidentWorker for Supervisor {
                 turn.finish()?;
                 return Ok(info);
             };
+            let mut record = self
+                .shared
+                .session_record(chat)?
+                .context("session record missing")?;
+            if record.initial_model.is_none() && record.model.as_ref() != Some(&info.current) {
+                record.initial_model = Some(info.current.clone());
+            }
+            // Some agents (including Claude) advertise a literal "default".
+            let reset = id == "reset" || (id == "default" && !info.choices.contains(&id));
+            record.model = (!reset).then_some(id);
+            let explicit = record.model.as_ref().or(self.shared.config.model.as_ref());
+            if explicit.is_none()
+                && record
+                    .initial_model
+                    .as_ref()
+                    .is_none_or(|m| !info.choices.contains(m))
+            {
+                // A legacy file may have only the override and load can echo
+                // it. Query a fresh selector without tools or a prompt.
+                let mut tools = None;
+                let query = self.rpc_session(&connection, None, &record.key, &mut tools, false);
+                let (_, options, _) = turn.setup(query).await?;
+                record.initial_model =
+                    model_info(options.as_deref().unwrap_or_default()).map(|m| m.current);
+            }
+            let target = explicit
+                .or(record.initial_model.as_ref())
+                .context("agent 未提供默认模型")?;
             let updated = turn
-                .setup(Self::apply_model(&connection, &session_id, info, &id))
+                .setup(Self::apply_model(&connection, &session_id, info, target))
                 .await?;
             // Persist a confirmed switch even if /stop raced its response.
             let finished = turn.finish();
@@ -1034,14 +1143,7 @@ impl ResidentWorker for Supervisor {
                 }
                 inner.slot(chat).model = Some(updated.clone());
             }
-            self.shared
-                .remember(SessionRecord {
-                    key: self.shared.turn_key(chat),
-                    session_id,
-                    empty: self.shared.session_record(chat)?.is_some_and(|r| r.empty),
-                    model: Some(id),
-                })
-                .await;
+            self.shared.remember(record).await;
             finished?;
             Ok(updated)
         })
@@ -1082,6 +1184,62 @@ impl ResidentWorker for Supervisor {
 
     fn reset_session(&self, chat: ChatKey) -> BoxFuture<'_, Result<super::SessionReset>> {
         Box::pin(self.new_session_inner(chat))
+    }
+
+    fn resume<'a>(
+        &'a self,
+        chat: ChatKey,
+        number: Option<usize>,
+        timezone: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let turn = self.begin_turn(chat).await?;
+            anyhow::ensure!(
+                turn.chat.chat_type == ChatType::Dm,
+                "群聊和共享会话不支持恢复。"
+            );
+            let (_, _, supported) = turn.setup(self.wait_ready()).await?;
+            anyhow::ensure!(supported, "当前 agent 不支持恢复会话。");
+            let recent = self
+                .shared
+                .session_record(&turn.chat)?
+                .map(|r| r.previous)
+                .unwrap_or_default();
+            if let Some(n) = number {
+                anyhow::ensure!(
+                    (1..=5).contains(&n) && n <= recent.len(),
+                    "编号无效。发送 /resume 查看会话。"
+                );
+                if let Err(error) = self
+                    .ensure_session(&turn, SessionStart::Resume(recent[n - 1].clone()))
+                    .await
+                {
+                    if error.is::<TurnCancelled>() {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, "could not resume requested session");
+                    bail!("恢复失败，已保留当前会话。");
+                }
+                return Ok(format!("已恢复第 {n} 个会话。"));
+            }
+            turn.finish()?;
+            if recent.is_empty() {
+                return Ok("暂无可恢复的会话。".into());
+            }
+            let mut list = "最近的会话（发送 /resume 1 恢复第一个）".to_owned();
+            for (i, old) in recent.iter().take(5).enumerate() {
+                let preview = match &old.preview {
+                    Some(p) => format!(
+                        "{} {}",
+                        crate::scheduler::display(p.at, timezone),
+                        super::clean_summary(&p.title)
+                    ),
+                    None => "早期会话（时间未知，无摘要）".into(),
+                };
+                list.push_str(&format!("\n{}. {preview}", i + 1));
+            }
+            Ok(list)
+        })
     }
 
     fn cancel(&self, chat: ChatKey) -> BoxFuture<'_, Result<bool>> {
@@ -1171,20 +1329,20 @@ fn record_session_notification(
                 && cost.currency.len() == 3
                 && cost.currency.bytes().all(|c| c.is_ascii_uppercase())
             {
-                usage.push_str(&format!(" ({} {})", cost.amount, cost.currency));
+                // Remove floating-point noise from cumulative costs without
+                // rounding a genuine small charge down to zero.
+                let mut amount = cost.amount;
+                let rounded = (amount * 1e8).round() / 1e8;
+                if (amount - rounded).abs() <= amount.abs() * f64::EPSILON * 2.0 {
+                    amount = rounded;
+                }
+                usage.push_str(&format!(" ({amount} {})", cost.currency));
             }
             let chat = active.chat.clone();
             inner.slot(&chat).usage = Some(usage);
         }
-        SessionUpdate::ToolCall(call) => {
-            active.after_tool = true;
-            active.new_step = true;
-            active.previews.update(call.into());
-        }
-        SessionUpdate::ToolCallUpdate(update) => {
-            active.after_tool = true;
-            active.previews.update(update);
-        }
+        SessionUpdate::ToolCall(call) => active.tool(call.into(), true),
+        SessionUpdate::ToolCallUpdate(update) => active.tool(update, false),
         SessionUpdate::AgentMessageChunk(chunk) => {
             let ContentBlock::Text(text) = chunk.content else {
                 return;

@@ -216,6 +216,7 @@ fn reply() -> OutboundMessage {
         },
         text: "reply".into(),
         reply_context: ReplyContext::Weixin {
+            run_id: None,
             context_token: Some("old".into()),
         },
     }

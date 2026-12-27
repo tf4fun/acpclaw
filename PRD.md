@@ -6,7 +6,7 @@
 - **Directory-as-Agent (`home_dir`)**: No Docker/containers. Each agent is isolated by its own `home_dir` (`cwd` + workspace files + memory/instructions + persisted session state).
 - **Always-resident workers**: Spawn configured ACP workers on startup and keep them resident; auto-restart with exponential backoff on unexpected exit and resume session via `session/load` (falling back to `session/new` if load fails). No idle eviction state machine.
 - **Minimal IM surface**: Only two native channels — **QQ Bot (official API v2 WebSocket)** and **Weixin / WeChat (Tencent iLink Bot HTTP long-poll)** — plus a local **CLI / stdio dry-run or mock test harness** for offline E2E verification.
-- **Target runtime**: Single lightweight Rust binary (`edition = "2024"`, `rust-version = "1.88"`), low RAM footprint suitable for Raspberry Pi 4 / Pi Zero 2 W (Void Linux aarch64), reusing the exact crates already cached in `/home/xxl/workspace/attyd/Cargo.toml` where possible (`agent-client-protocol` rev `754d5aa1ce2cfa54ba2c2a6d3edc7e7b6bce28eb`, `tokio`, `reqwest`, `async-tungstenite`, `serde`, `serde_json`, `clap`, `tracing`, `anyhow`, `uuid`, `base64`).
+- **Target runtime**: Single lightweight Rust binary (`edition = "2024"`, `rust-version = "1.88"`), low RAM footprint suitable for Raspberry Pi 4 / Pi Zero 2 W (Void Linux aarch64), using the dependencies pinned in `Cargo.lock` (`agent-client-protocol` rev `754d5aa1ce2cfa54ba2c2a6d3edc7e7b6bce28eb`, `tokio`, `reqwest`, `async-tungstenite`, `serde`, `serde_json`, `clap`, `tracing`, `anyhow`, `uuid`, `base64`).
 
 ## 2. Core User Flows
 1. **Configuration (`acpclaw.toml`)**:
@@ -44,7 +44,7 @@
 
 ## 4. Quality & Verification Bar
 - Clean modular Rust codebase under `src/` with `#![deny(warnings)]` compatibility and `rust-version = "1.88"`.
-- Zero unverified guesses on ACP or IM wire formats (refer to `docs/IM_PROTOCOLS.md` and `/home/xxl/workspace/attyd/src/agent_process.rs`).
+- Zero unverified guesses on ACP or IM wire formats (refer to `docs/IM_PROTOCOLS.md` and `src/acp/worker.rs`).
 - Comprehensive automated tests (`cargo test`):
   - Unit tests for config parsing, routing, deduplication, message chunking, slash commands, state persistence.
   - Integration test with a **mock ACP worker** (real child process speaking ACP stdio NDJSON) verifying resident startup, prompt → streamed reply, `/new`, `/stop`, and crash auto-restart + `session/load`.

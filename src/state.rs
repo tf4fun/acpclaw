@@ -19,8 +19,30 @@ pub struct SessionRecord {
     pub empty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The selector on session/new, before applying any override. Some
+    /// agents return the last selected model instead on session/load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<SessionPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<PreviousSession>,
     pub key: TurnKey,
     pub session_id: SessionId,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct PreviousSession {
+    pub session_id: SessionId,
+    pub initial_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<SessionPreview>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct SessionPreview {
+    pub at: u64,
+    pub title: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -408,6 +430,9 @@ mod tests {
 
     fn record(agent: &str, chat_id: &str, session: &str) -> SessionRecord {
         SessionRecord {
+            initial_model: None,
+            preview: None,
+            previous: vec![],
             empty: false,
             model: None,
             key: turn_key(agent, chat_id),
@@ -562,6 +587,9 @@ mod tests {
             let store = open(&state_dir).await.unwrap();
             store
                 .save_session(SessionRecord {
+                    initial_model: None,
+                    preview: None,
+                    previous: vec![],
                     empty: false,
                     model: None,
                     key: key.clone(),

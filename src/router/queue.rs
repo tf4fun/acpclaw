@@ -2,6 +2,10 @@ use super::*;
 use crate::types::ChatType;
 use tokio::time::Instant;
 
+const MAX_MESSAGES: usize = 8;
+const MAX_BYTES: usize = 16 * 1024;
+const MAX_FILES: usize = 8;
+
 struct Active {
     downloading: Option<CancellationToken>,
     chat: ChatKey,
@@ -13,6 +17,7 @@ pub(super) struct QueueHandle {
     task: tokio::task::AbortHandle,
     active: Option<Active>,
     waiting: VecDeque<Job>,
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl QueueHandle {
@@ -23,19 +28,99 @@ impl QueueHandle {
         });
         (active.map(|a| a.started.elapsed()), self.waiting.len(), own)
     }
+
+    // Count original messages until pickup so /queue, /queue clear and the
+    // capacity limit all see the same FIFO. No single input is truncated.
+    fn batch(&self, wait_secs: u32) -> (usize, Option<Instant>) {
+        let mut count = 0;
+        let mut bytes = 0;
+        let mut files = 0;
+        let limit = self
+            .waiting
+            .front()
+            .and_then(|j| j.wait_until)
+            .map(|first| first + Duration::from_secs(2 * u64::from(wait_secs)));
+        let mut files_only = true;
+        for job in self.waiting.iter().take(MAX_MESSAGES) {
+            let JobKind::Prompt(parts) = &job.kind else {
+                break;
+            };
+            bytes += parts[0].text.len() + usize::from(count > 0);
+            files += parts[0].attachments.len();
+            if count > 0 && (bytes > MAX_BYTES || files > MAX_FILES) {
+                break;
+            }
+            count += 1;
+            // Once a caption arrives there is no more waiting, even when
+            // another image is already queued behind it.
+            files_only &= job.wait_until.is_some();
+            if job.end_batch {
+                break;
+            }
+        }
+        let deadline = limit
+            .filter(|_| files_only)
+            .and_then(|cap| self.waiting[count - 1].wait_until.map(|last| last.min(cap)));
+        (count, deadline)
+    }
+
+    fn pickup(&mut self, now: Instant, wait_secs: u32) -> Result<Job, Instant> {
+        let (count, deadline) = self.batch(wait_secs);
+        if count == self.waiting.len()
+            && count < MAX_MESSAGES
+            && let Some(until) = deadline
+            && until > now
+        {
+            return Err(until);
+        }
+        let mut job = self.waiting.pop_front().unwrap();
+        if let JobKind::Prompt(parts) = &mut job.kind {
+            for _ in 1..count {
+                let next = self.waiting.pop_front().unwrap();
+                let JobKind::Prompt(more) = next.kind else {
+                    unreachable!()
+                };
+                parts.extend(more);
+                job.reply_base = next.reply_base;
+            }
+        }
+        Ok(job)
+    }
 }
 
-pub(super) fn stop_download(shared: &RouterShared, key: &TurnKey) -> bool {
-    let queues = shared.lock_queues();
-    if let Some(token) = queues
-        .get(key)
-        .and_then(|q| q.active.as_ref())
-        .and_then(|a| a.downloading.as_ref())
+// Local commands bypass the FIFO, but still separate the messages on
+// either side. Looking at a queue must not start a pending download.
+pub(super) fn boundary(shared: &RouterShared, key: &TurnKey) {
+    if let Some(job) = shared
+        .lock_queues()
+        .get_mut(key)
+        .and_then(|q| q.waiting.back_mut())
     {
-        token.cancel();
-        return true;
+        job.end_batch = true;
     }
-    false
+}
+
+pub(super) fn stop_before_prompt(
+    shared: &RouterShared,
+    key: &TurnKey,
+    msg: &InboundMessage,
+) -> Option<String> {
+    let mut queues = shared.lock_queues();
+    let q = queues.get_mut(key)?;
+    if let Some(active) = &q.active {
+        let token = active.downloading.as_ref()?;
+        token.cancel();
+        return Some("cancelled current turn".into());
+    }
+    // The timeout and this removal contend for the same queue lock. A
+    // successful stop cannot leave any of the acknowledged inputs behind.
+    let (count, deadline) = q.batch(shared.config.attachment_wait_secs);
+    if deadline.is_some() && owned(&q.waiting[0], &msg.chat, &msg.peer_id) {
+        q.waiting.drain(..count);
+        q.changed.notify_one();
+        return Some(format!("已取消 {count} 条等待文字的附件消息。"));
+    }
+    Some("nothing to cancel".into())
 }
 
 // The worker has no turn yet during download. Serialize the handoff with
@@ -43,17 +128,15 @@ pub(super) fn stop_download(shared: &RouterShared, key: &TurnKey) -> bool {
 pub(super) async fn download(
     shared: &RouterShared,
     key: &TurnKey,
-    shutdown: &CancellationToken,
     work: impl Future<Output = ()>,
 ) -> bool {
-    let stop = shutdown.child_token();
-    {
-        let mut queues = shared.lock_queues();
-        let Some(active) = queues.get_mut(key).and_then(|q| q.active.as_mut()) else {
-            return false;
-        };
-        active.downloading = Some(stop.clone());
-    }
+    let Some(stop) = shared
+        .lock_queues()
+        .get(key)
+        .and_then(|q| q.active.as_ref()?.downloading.clone())
+    else {
+        return false;
+    };
     let result = stop.run_until_cancelled(work).await;
     let mut queues = shared.lock_queues();
     let Some(active) = queues.get_mut(key).and_then(|q| q.active.as_mut()) else {
@@ -70,9 +153,11 @@ fn owned(job: &Job, chat: &ChatKey, peer: &str) -> bool {
 fn preview(kind: &JobKind) -> String {
     let text = match kind {
         JobKind::NewSession => return "/new".into(),
+        JobKind::Resume(None) => return "/resume".into(),
+        JobKind::Resume(Some(n)) => return format!("/resume {n}"),
         JobKind::Model(None) => return "/model".into(),
         JobKind::Model(Some(id)) => return format!("/model {}", short(id)),
-        JobKind::Prompt(text, _) => text,
+        JobKind::Prompt(parts) => &parts[0].text,
     };
     let summary = short(text);
     if summary.trim().is_empty() {
@@ -95,20 +180,57 @@ pub(super) fn command(
     shared: &RouterShared,
     key: &TurnKey,
     msg: &InboundMessage,
+    args: &str,
 ) -> Option<String> {
-    let command = msg.text.trim();
-    if !msg.attachments.is_empty() || !matches!(command, "/queue" | "/clear") {
-        return None;
-    }
     if msg.chat.chat_type != ChatType::Dm {
         return Some("请在私聊中管理自己的队列。".into());
     }
+    let (verb, rest) = word(args);
+    match verb.to_ascii_lowercase().as_str() {
+        "steer" | "steering" | "followup" | "follow-ups" | "followups" | "collect" | "coalesce"
+        | "interrupt" | "interrupts" | "abort" | "backlog" | "default" | "reset" | "edit"
+        | "move" | "queue" | "queued" | "steer+backlog" | "steer-backlog" | "steer_backlog" => {
+            return Some("不支持这种队列操作。可用 /queue 查看待办。".into());
+        }
+        "rm" if verb == "rm" && rest.bytes().all(|c| c.is_ascii_digit()) => {}
+        "rm" => return Some("用法：/queue rm 编号。".into()),
+        "" | "list" | "clear" if matches!(args, "" | "list" | "clear") => {}
+        "list" | "clear" => return Some("用法：/queue list 或 /queue clear。".into()),
+        arg if arg
+            .split_once([':', '='])
+            .is_some_and(|(k, _)| matches!(k, "cap" | "drop" | "debounce")) =>
+        {
+            return Some("不支持修改队列参数。".into());
+        }
+        _ => return None,
+    }
     let mut queues = shared.lock_queues();
     let queue = queues.get_mut(key);
-    if command == "/clear" {
+    if verb == "rm" {
+        let removed = queue.and_then(|q| {
+            let n = rest.parse::<usize>().ok()?.checked_sub(1)?;
+            let (i, _) = q
+                .waiting
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| owned(j, &msg.chat, &msg.peer_id))
+                .nth(n)?;
+            let job = q.waiting.remove(i)?;
+            if i > 0 && job.end_batch {
+                q.waiting[i - 1].end_batch = true;
+            }
+            q.changed.notify_one();
+            Some(format!("已移除第 {} 条排队任务。", n + 1))
+        });
+        return Some(
+            removed.unwrap_or_else(|| "编号无效。用 /queue 查看后发送 /queue rm 编号。".into()),
+        );
+    }
+    if args == "clear" {
         let removed = queue.map_or(0, |q| {
             let before = q.waiting.len();
             q.waiting.retain(|job| !owned(job, &msg.chat, &msg.peer_id));
+            q.changed.notify_one();
             before - q.waiting.len()
         });
         return Some(format!("已清理 {removed} 条排队任务。"));
@@ -153,7 +275,7 @@ pub(super) fn revoke(shared: &RouterShared, token: &CancellationToken) {
 pub(super) fn enqueue(
     shared: &Arc<RouterShared>,
     joinset: &mut JoinSet<()>,
-    job: Job,
+    mut job: Job,
     shutdown: &CancellationToken,
 ) -> EnqueueOutcome {
     let mut queues = shared.lock_queues();
@@ -174,8 +296,22 @@ pub(super) fn enqueue(
             )),
             active: None,
             waiting: VecDeque::new(),
+            changed: Default::default(),
         });
-    if queue.waiting.len() >= QUEUE_WAITING_CAPACITY + usize::from(queue.active.is_none()) {
+    // Seal the previous message on a change of owner or a FIFO command.
+    // This boundary must survive clearing a different chat or revoking a job.
+    if let Some(prev) = queue.waiting.back_mut() {
+        prev.end_batch |= job.end_batch || prev.chat != job.chat || prev.peer_id != job.peer_id;
+    } else if queue.active.is_none() && job.wait_until.is_none() {
+        // An idle text never depends on when the consumer is first polled.
+        job.end_batch = true;
+    }
+    let starting = queue.active.is_none()
+        && queue
+            .waiting
+            .front()
+            .is_some_and(|j| j.wait_until.is_none());
+    if queue.waiting.len() >= QUEUE_WAITING_CAPACITY + usize::from(starting) {
         if let Some(run) = job.schedule
             && let Some(done) = run.done
         {
@@ -184,6 +320,7 @@ pub(super) fn enqueue(
         return EnqueueOutcome::Busy;
     }
     queue.waiting.push_back(job);
+    queue.changed.notify_one();
     EnqueueOutcome::Queued
 }
 
@@ -191,23 +328,40 @@ async fn queue_loop(shared: Arc<RouterShared>, key: TurnKey, shutdown: Cancellat
     while !shutdown.is_cancelled() {
         // Pickup, clear and retirement share one lock. No producer can append
         // between observing an empty FIFO and removing its consumer.
-        let (mut job, started) = {
+        let pickup = {
             let mut queues = shared.lock_queues();
             let Some(queue) = queues.get_mut(&key) else {
                 return;
             };
-            let Some(job) = queue.waiting.pop_front() else {
+            if queue.waiting.is_empty() {
                 queues.remove(&key);
                 return;
-            };
+            }
+            queue.active = None;
             let started = Instant::now();
-            queue.active = Some(Active {
-                downloading: None,
-                chat: job.chat.clone(),
-                peer: job.peer_id.clone(),
-                started,
-            });
-            (job, started)
+            match queue.pickup(started, shared.config.attachment_wait_secs) {
+                Ok(job) => {
+                    queue.active = Some(Active {
+                        downloading: job.has_files().then(|| shutdown.child_token()),
+                        chat: job.chat.clone(),
+                        peer: job.peer_id.clone(),
+                        started,
+                    });
+                    Ok((job, started))
+                }
+                Err(until) => Err((until, queue.changed.clone())),
+            }
+        };
+        let (mut job, started) = match pickup {
+            Ok(ready) => ready,
+            Err((until, changed)) => {
+                tokio::select! {
+                    _=shutdown.cancelled()=>return,
+                    _=tokio::time::sleep_until(until)=>{},
+                    _=changed.notified()=>{},
+                }
+                continue;
+            }
         };
         let done = job.schedule.as_mut().and_then(|s| s.done.take());
         let outcome = run(&shared, job, started, &shutdown).await;

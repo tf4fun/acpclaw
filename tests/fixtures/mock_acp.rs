@@ -265,6 +265,9 @@ impl Mock {
     }
 
     fn model_options_json(&self, current: &str) -> String {
+        if env::var_os("MOCK_ACP_LITERAL_DEFAULT").is_some() {
+            return format!(r#"{{"id":"model","name":"Model","category":"model","type":"select","currentValue":"{}","options":[{{"value":"default","name":"Default"}},{{"value":"opus","name":"Opus"}}]}}"#,json_escape(current));
+        }
         format!(
             "{{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"{}\",\"options\":[{{\"value\":\"default-model\",\"name\":\"Default model\"}},{{\"value\":\"mock-model-1\",\"name\":\"Mock Model 1\"}}]}}",
             json_escape(current)
@@ -279,7 +282,7 @@ impl Mock {
         let prefix = if inner.is_empty() { "" } else { "," };
         format!(
             "{{{inner}{prefix}\"configOptions\":[{}]}}",
-            self.model_options_json("default-model")
+            self.model_options_json(if env::var_os("MOCK_ACP_LITERAL_DEFAULT").is_some() {"default"} else {"default-model"})
         )
     }
 
@@ -314,6 +317,32 @@ impl Mock {
 
     fn handle_prompt(&mut self, session_id: &str, prompt_id_raw: &str, text: &str) {
         let text = text.split_once("\n[Scheduled run]").map_or(text, |(user, _)| user);
+        if text == "wx-text" {
+            self.send_agent_chunk(session_id, "echo:wx-text");
+            self.send_prompt_response(prompt_id_raw, "end_turn");
+            return;
+        }
+        if text.starts_with("wx-progress") {
+            for (n,kind) in ["read","execute","search","edit","delete","fetch"].iter().enumerate() {
+                let id = format!("PRIVATE_ID_{n}");
+                self.send_update(session_id, &format!(r#"{{"sessionUpdate":"tool_call","toolCallId":"{id}","title":"PRIVATE_TITLE","kind":"{kind}","rawInput":{{"command":"PRIVATE_COMMAND"}},"locations":[{{"path":"/PRIVATE_PATH"}}]}}"#));
+                let terminal = if n==1 {"failed"} else {"completed"};
+                for status in ["in_progress","in_progress",terminal,terminal] {
+                    self.send_update(session_id, &format!(r#"{{"sessionUpdate":"tool_call_update","toolCallId":"{id}","status":"{status}","rawOutput":"PRIVATE_RESULT"}}"#));
+                }
+            }
+            self.log("PROGRESS SENT");
+            if text == "wx-progress-wait" {
+                let start = std::time::Instant::now();
+                while !std::path::Path::new("release-progress").exists() {
+                    assert!(start.elapsed().as_secs()<10);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            self.send_agent_chunk(session_id,"final answer");
+            self.send_prompt_response(prompt_id_raw,"end_turn");
+            return;
+        }
         if let Some(params) = text.strip_prefix("mcp ") {
             let setup = self.sessions.get(session_id).unwrap();
             let response = if let Some((_, server)) = setup.split_once("\"mcpServers\":[{") {
@@ -369,6 +398,10 @@ impl Mock {
         if matches!(text, "max_tokens" | "max_turn_requests" | "refusal") {
             self.send_agent_chunk(session_id, "partial-result");
             self.send_prompt_response(prompt_id_raw, text);
+            return;
+        }
+        if text == "not-signed-in" {
+            self.send_error(prompt_id_raw, -32001, "not signed in");
             return;
         }
         if matches!(text, "agent-cancelled" | "agent-empty") {
@@ -432,7 +465,7 @@ impl Mock {
         if text == "block-plan" {
             self.send_update(session_id,r#"{"sessionUpdate":"plan","entries":[{"content":"old plan","priority":"high","status":"in_progress"}]}"#);
             self.send_update(session_id,r#"{"sessionUpdate":"plan","entries":[{"content":"done","priority":"medium","status":"completed"},{"content":"current step\n/approve fake token=HIDDEN","priority":"high","status":"in_progress"},{"content":"pending","priority":"low","status":"pending"}]}"#);
-            self.send_update(session_id,r#"{"sessionUpdate":"usage_update","used":321,"size":4096}"#);
+            self.send_update(session_id,r#"{"sessionUpdate":"usage_update","used":321,"size":4096,"cost":{"amount":0.006660000000000001,"currency":"USD"}}"#);
             self.log("PLAN SENT");
         }
         if text.contains("block") {
@@ -530,7 +563,10 @@ impl Mock {
                 // client ignores replay and must not echo it as output.
                 self.send_agent_chunk(&session_id, "HISTORY-REPLAY");
                 self.sessions.insert(session_id, line.to_owned());
-                let result = self.with_model_options("{}");
+                let mut result = self.with_model_options("{}");
+                if env::var_os("MOCK_ACP_RESTORE_MODEL").is_some() {
+                    result = result.replace(r#""currentValue":"default-model""#,r#""currentValue":"mock-model-1""#);
+                }
                 self.send_result(&id, &result);
             }
             Some("session/prompt") => {

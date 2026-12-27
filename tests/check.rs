@@ -550,6 +550,7 @@ fn cli_version_matches_change_notes_and_example_covers_opt_in_settings() {
         if scheduling
             || [
                 "timezone",
+                "attachment_wait_secs",
                 "reply_mode",
                 "inbox_retention_days",
                 "save_memory_on_new",
@@ -566,6 +567,7 @@ fn cli_version_matches_change_notes_and_example_covers_opt_in_settings() {
     }
     let cfg: acpclaw::config::Config = toml::from_str(&sample).unwrap();
     assert_eq!(cfg.schedules[0].catch_up_secs, Some(900));
+    assert_eq!(cfg.attachment_wait_secs, 5);
     assert_eq!(cfg.schedules[0].timezone.as_deref(), Some("Europe/London"));
     assert_eq!(cfg.timezone.as_deref(), Some("Asia/Shanghai"));
     assert!(cfg.schedules[0].permission_mode.is_some());

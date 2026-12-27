@@ -1,4 +1,4 @@
-use super::{RouterShared, channel_allows, deliver_text, route};
+use super::{RouterShared, channel_allows, deliver_text, routed_agent, word};
 use crate::mcp::{Action, Kind, When};
 use crate::scheduler::{self, Cron, Failures};
 use crate::types::{ChatKey, ChatType, InboundMessage, OutboundMessage, ReplyContext};
@@ -122,11 +122,6 @@ fn number(s: &str) -> Option<u64> {
     s.bytes()
         .all(|b| b.is_ascii_digit())
         .then(|| s.parse().ok())?
-}
-
-fn word(s: &str) -> (&str, &str) {
-    let (first, rest) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
-    (first, rest.trim_start())
 }
 
 fn valid_legacy_text(s: &str) -> bool {
@@ -289,18 +284,9 @@ impl Item {
     }
 
     fn allowed(&self, shared: &RouterShared) -> bool {
-        let probe = InboundMessage {
-            quote: None,
-            chat: self.chat.clone(),
-            peer_id: self.peer.clone(),
-            msg_id: String::new(),
-            attachments: vec![],
-            text: String::new(),
-            reply_context: None,
-        };
         shared.channels.contains_key(&self.chat.channel)
             && channel_allows(&shared.config, self.chat.channel, &self.peer)
-            && matches!(route(&shared.config,&probe),Ok(Some(turn)) if turn.agent==self.agent)
+            && routed_agent(&shared.config, &self.chat, &self.peer) == Some(self.agent.as_str())
     }
 
     async fn send(&self, shared: &RouterShared, stop: &CancellationToken) -> bool {

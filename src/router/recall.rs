@@ -67,11 +67,7 @@ pub(super) fn start(
     let permit = SLOTS
         .try_acquire()
         .map_err(|_| "本地检索繁忙，请稍后重试。")?;
-    let agent = config
-        .agents
-        .iter()
-        .find(|a| a.name == agent)
-        .ok_or("工作区不可用。")?;
+    let agent = config.agent(agent).ok_or("工作区不可用。")?;
     let home = agent.home_dir.clone();
     let query = query.to_owned();
     Ok(tokio::task::spawn_blocking(move || {

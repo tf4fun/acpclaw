@@ -4,8 +4,10 @@
 
 当常驻 agent 为当前 prompt 发出 `session/request_permission`，并提供 `allow_once` 时，原私聊会收到工具类别和一次性短码。请在同一私聊用原账号单独发送以下一条消息，把 `CODE` 换成收到的短码：
 
-- `/approve CODE`：仅允许本次操作。
-- `/deny CODE`：优先返回 `reject_once`，没有唯一可用的单次拒绝选项时返回 `cancelled`。
+- `/approve CODE` 或 `/approve CODE allow-once` 仅允许本次操作。
+- `/deny CODE` 或 `/approve CODE deny` 优先返回 `reject_once`，没有唯一可用的单次拒绝选项时返回 `cancelled`。
+
+缺少短码或多写参数时会提示用法，不消耗短码，也不提示短码是否有效。`session`、`always` 和 `allow-always` 不能用来授权。
 
 短码区分大小写，60 秒有效（含发送时间），仅保存在内存中。即使使用共享会话，审批仍绑定发起消息的通道、私聊和用户。只有生效名单中具名的用户可以审批，通配符 `*` 不授予审批权。无效短码或其他账号的回复没有回执，也不会消耗原短码。停止、回合结束或进程重启后旧码失效。
 

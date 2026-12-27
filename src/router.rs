@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -15,10 +15,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp::{TurnResult, WorkerPhase, WorkerPool};
 use crate::channels::Channel;
-use crate::config::Config;
+use crate::config::{Config, ReplyMode};
 use crate::scheduler;
 use crate::types::{
-    ChannelKind, ChatKey, InboundMessage, OutboundMessage, ReplyContext, SlashCommand, TurnKey,
+    ChannelKind, ChatKey, ChatType, InboundMessage, OutboundMessage, ReplyContext, SlashCommand,
+    TurnKey,
 };
 
 mod local;
@@ -43,43 +44,37 @@ const QUEUE_WAITING_CAPACITY: usize = 32;
 /// senders in one group resolve to the same `TurnKey` for a given agent.
 /// Shared scope also folds different chats into that agent's queue.
 pub fn route(config: &Config, message: &InboundMessage) -> Result<Option<TurnKey>> {
-    let make = |agent: &str| Some(turn_key(config, agent, &message.chat));
+    Ok(routed_agent(config, &message.chat, &message.peer_id)
+        .map(|agent| turn_key(config, agent, &message.chat)))
+}
+
+fn routed_agent<'a>(config: &'a Config, chat: &ChatKey, peer: &str) -> Option<&'a str> {
+    let mut by_peer = None;
     for agent in &config.agents {
         for route in &agent.routes {
-            if route.channel == message.chat.channel
-                && route.chat_id.as_deref() == Some(message.chat.chat_id.as_str())
-            {
-                return Ok(make(&agent.name));
+            if route.channel != chat.channel {
+                continue;
+            }
+            if route.chat_id.as_deref() == Some(&chat.chat_id) {
+                return Some(&agent.name);
+            }
+            if route.peer_id.as_deref() == Some(peer) {
+                by_peer.get_or_insert(agent.name.as_str());
             }
         }
     }
-    for agent in &config.agents {
-        for route in &agent.routes {
-            if route.channel == message.chat.channel
-                && route.peer_id.as_deref() == Some(message.peer_id.as_str())
-            {
-                return Ok(make(&agent.name));
-            }
-        }
-    }
-    let channel_default = match message.chat.channel {
+    let channel_default = match chat.channel {
         ChannelKind::Weixin => &config.channels.weixin.default_agent,
         ChannelKind::Qqbot => &config.channels.qqbot.default_agent,
     };
-    if let Some(agent) = channel_default {
-        return Ok(make(agent));
-    }
-    if let Some(agent) = &config.default_agent {
-        return Ok(make(agent));
-    }
-    Ok(None)
+    by_peer
+        .or(channel_default.as_deref())
+        .or(config.default_agent.as_deref())
 }
 
 fn turn_key(config: &Config, agent: &str, chat: &ChatKey) -> TurnKey {
     let scope = config
-        .agents
-        .iter()
-        .find(|a| a.name == agent)
+        .agent(agent)
         .map(|a| a.session_scope)
         .unwrap_or_default();
     TurnKey {
@@ -90,17 +85,19 @@ fn turn_key(config: &Config, agent: &str, chat: &ChatKey) -> TurnKey {
 
 const HELP: &str = "/help 查看命令
 /whoami 私聊查看自己的发送者 ID
-/status 查看通道、回合时长、排队数，以及可用的计划和用量
+/status 通道、排队数、计划和用量
 /stop 停止当前请求，保留排队消息
-/full 查看最近一条省略了过程输出的回复全文
-/new 排队开启新会话，按配置先保存记忆（可用 /stop 跳过保存）
+/full 查看最近省略的全文
+/verbose [on|off] 查看或切换过程输出
+/new 排队开启新会话
 /model 查看当前和可用模型
-/model <id> 排队切换模型
-/jobs 查看配置的定时任务、最近结果和失败状态
+/model <id> 切换模型，reset 恢复默认
+/jobs 查看定时任务
 
 以下命令仅限私聊
-/queue 查看运行时长与我的待办
-/clear 清空我的排队任务，不停止当前任务
+/resume [编号] 列出或恢复最近的会话（非共享）
+/queue 查看我的待办，加文字可排队
+/queue clear 清空待办，/queue rm 编号 移除一条
 /approve CODE 仅允许本次权限请求（ask）
 /deny CODE 拒绝本次权限请求（ask）
 /remind 10m 喝水
@@ -113,21 +110,35 @@ const HELP: &str = "/help 查看命令
 请直接输入命令，不带附件。引用内容和语音转写不会触发命令。
 可以发图片或文件让助手查看。开启工具后，私聊可请助手设置提醒或定时执行任务。";
 
+fn word(s: &str) -> (&str, &str) {
+    let (first, rest) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
+    (first, rest.trim_start())
+}
+
 pub fn parse_command(text: &str) -> Option<SlashCommand> {
-    match text.trim() {
-        "/help" => Some(SlashCommand::Help),
-        "/whoami" => Some(SlashCommand::Whoami),
-        "/new" => Some(SlashCommand::New),
-        "/stop" => Some(SlashCommand::Stop),
-        "/status" => Some(SlashCommand::Status),
-        "/jobs" => Some(SlashCommand::Jobs),
-        "/full" => Some(SlashCommand::Full),
-        "/model" => Some(SlashCommand::Model(None)),
-        other => match other.split_once(char::is_whitespace) {
-            Some(("/model", id)) => Some(SlashCommand::Model(Some(id.trim().into()))),
-            _ => None,
+    use SlashCommand::*;
+    Some(match word(text.trim()) {
+        ("/help" | "/commands", "") => Help,
+        ("/whoami" | "/id", "") => Whoami,
+        ("/new" | "/reset", "") => New,
+        ("/new" | "/reset", _) => Usage("用法：单独发送 /new 开启新会话，再发送文字。"),
+        ("/resume" | "/sessions", "") => Resume(None),
+        ("/resume" | "/sessions", n) => match n.parse() {
+            Ok(i @ 1..=5) if n.len() == 1 => Resume(Some(i)),
+            _ => Usage("用法：/resume 查看会话，/resume 编号 恢复其中一个。"),
         },
-    }
+        ("/stop", "") => Stop,
+        ("/status", "") => Status,
+        ("/jobs" | "/cron", "" | "list") => Jobs,
+        ("/jobs" | "/cron", _) => Usage("只支持用 /jobs 查看定时任务，不支持其他操作。"),
+        ("/full", "") => Full,
+        ("/model" | "/models", "") => Model(None),
+        ("/model" | "/models", id) => Model(Some(id.into())),
+        ("/verbose" | "/v", arg) => Verbose(arg.into()),
+        ("/queue" | "/q", arg) => Queue(arg.into()),
+        ("/clear", _) => Usage("没有清除任何内容。私聊清空排队用 /queue clear，新会话用 /new。"),
+        _ => return None,
+    })
 }
 
 /// Split `text` into chunks of at most `max_chars` Unicode scalar values.
@@ -166,7 +177,7 @@ pub fn chunks(text: &str, max_chars: NonZeroUsize) -> Vec<&str> {
     out
 }
 
-type DedupKey = (ChannelKind, String);
+type DedupKey = (ChannelKind, Arc<str>);
 
 /// Bounded TTL deduplication cache keyed by `(channel, msg_id)`.
 ///
@@ -198,39 +209,29 @@ impl DedupCache {
         self.entries.len()
     }
 
-    fn expired(&self, inserted: Instant, now: Instant) -> bool {
-        now >= inserted && now.duration_since(inserted) >= self.ttl
-    }
-
-    fn prune_expired(&mut self, now: Instant) {
-        while let Some((_, inserted)) = self.order.front() {
-            if !self.expired(*inserted, now) {
-                break;
-            }
-            let (key, inserted) = self.order.pop_front().unwrap();
-            if self.entries.get(&key) == Some(&inserted) {
-                self.entries.remove(&key);
-            }
+    fn evict_oldest(&mut self) {
+        let (key, inserted) = self.order.pop_front().unwrap();
+        if self.entries.get(&key) == Some(&inserted) {
+            self.entries.remove(&key);
         }
     }
 
-    /// Record `key`; returns true if it was already seen and not expired.
+    /// The index and expiry queue share the complete platform ID.
     fn seen(&mut self, key: DedupKey, now: Instant) -> bool {
-        self.prune_expired(now);
-        if let Some(&inserted) = self.entries.get(&key) {
-            if !self.expired(inserted, now) {
+        let ttl = self.ttl;
+        let expired = |at| now.checked_duration_since(at).is_some_and(|age| age >= ttl);
+        while self.order.front().is_some_and(|&(_, at)| expired(at)) {
+            self.evict_oldest();
+        }
+        if let Some(&at) = self.entries.get(&key) {
+            if !expired(at) {
                 return true;
             }
             self.entries.remove(&key);
         }
-        // Evict first so one overflow never doubles the ring buffer.
+        // Every live entry has a queue item, possibly after some stale ones.
         while self.entries.len() >= self.capacity {
-            let Some((old_key, inserted)) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.get(&old_key) == Some(&inserted) {
-                self.entries.remove(&old_key);
-            }
+            self.evict_oldest();
         }
         self.entries.insert(key.clone(), now);
         self.order.push_back((key, now));
@@ -253,14 +254,23 @@ pub trait Router: Send {
     ) -> BoxFuture<'static, Result<()>>;
 }
 
-#[derive(Clone)]
+struct PromptPart {
+    text: String,
+    // The entire text is a prefix for quote-only messages.
+    quote_bytes: usize,
+    attachments: Vec<crate::types::InboundAttachment>,
+}
+
 enum JobKind {
-    Prompt(String, Vec<crate::types::InboundAttachment>),
+    Prompt(Vec<PromptPart>),
     Model(Option<String>),
+    Resume(Option<usize>),
     NewSession,
 }
 
 struct Job {
+    end_batch: bool,
+    wait_until: Option<tokio::time::Instant>,
     peer_id: Option<String>,
     turn: TurnKey,
     chat: ChatKey,
@@ -272,6 +282,12 @@ struct Job {
     channel: Arc<dyn Channel>,
 }
 
+impl Job {
+    fn has_files(&self) -> bool {
+        matches!(&self.kind, JobKind::Prompt(parts) if parts.iter().any(|p| !p.attachments.is_empty()))
+    }
+}
+
 struct RouterShared {
     reminder_error: std::sync::atomic::AtomicBool,
     cleanup_errors: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
@@ -279,6 +295,7 @@ struct RouterShared {
     wx_replies: local::Replies,
     qq_replies: local::Replies,
     full_replies: local::FullReplies,
+    reply_modes: Mutex<HashMap<ChatKey, ReplyMode>>,
     approvals: Arc<approvals::Pending>,
     statuses: Vec<Arc<scheduler::Status>>,
     config: Arc<Config>,
@@ -299,17 +316,6 @@ impl RouterShared {
     fn lock_queues(&self) -> MutexGuard<'_, HashMap<TurnKey, QueueHandle>> {
         self.queues.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    fn queue_snapshot(
-        &self,
-        key: &TurnKey,
-        message: &InboundMessage,
-    ) -> (Option<Duration>, usize, bool) {
-        match self.lock_queues().get(key) {
-            Some(handle) => handle.snapshot(message),
-            None => (None, 0, false),
-        }
-    }
 }
 
 enum EnqueueOutcome {
@@ -321,8 +327,9 @@ enum EnqueueOutcome {
 fn reply_base_for(message: &InboundMessage) -> ReplyContext {
     match message.chat.channel {
         ChannelKind::Weixin => ReplyContext::Weixin {
+            run_id: None,
             context_token: match &message.reply_context {
-                Some(ReplyContext::Weixin { context_token }) => context_token.clone(),
+                Some(ReplyContext::Weixin { context_token, .. }) => context_token.clone(),
                 _ => None,
             },
         },
@@ -339,8 +346,8 @@ fn reply_base_for(message: &InboundMessage) -> ReplyContext {
 fn reply_context(base: &ReplyContext, chat: &ChatKey, offset: usize) -> ReplyContext {
     if let ReplyContext::Qqbot { msg_id, msg_seq } = base {
         let limit = match chat.chat_type {
-            crate::types::ChatType::Dm => 4,
-            crate::types::ChatType::Group => 5,
+            ChatType::Dm => 4,
+            ChatType::Group => 5,
         };
         let seq = msg_seq.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
         if seq > limit {
@@ -356,7 +363,7 @@ fn reply_context(base: &ReplyContext, chat: &ChatKey, offset: usize) -> ReplyCon
 
 async fn deliver_text(
     channel: &Arc<dyn Channel>,
-    chat: &crate::types::ChatKey,
+    chat: &ChatKey,
     base: &ReplyContext,
     text: &str,
     shutdown: &CancellationToken,
@@ -465,7 +472,7 @@ async fn execute_job(
 ) -> &'static str {
     let channel = Arc::clone(&job.channel);
     let chat = job.chat.clone();
-    let base = job.reply_base.clone();
+    let mut base = job.reply_base.clone();
     let Some(worker) = shared.workers.worker(&job.turn.agent) else {
         if job.schedule.is_some() {
             return "unavailable";
@@ -497,22 +504,30 @@ async fn execute_job(
             text
         }
     };
-    match job.kind {
-        JobKind::Prompt(ref text, ref attachments) => {
-            let Some(agent) = shared
-                .config
-                .agents
-                .iter()
-                .find(|a| a.name == job.turn.agent)
-            else {
+    let command: BoxFuture<'_, Result<String>> = match job.kind {
+        JobKind::Prompt(ref parts) => {
+            let Some(agent) = shared.config.agent(&job.turn.agent) else {
                 return "unavailable";
             };
-            let mut prompt = text.clone();
+            let mut prompt = String::new();
+            let (mut body, mut quote) = (None, None);
             let mut images = Vec::new();
             let mut missing = 0usize;
-            if !attachments.is_empty() {
-                let save = async {
-                    for attachment in attachments {
+            let save = async {
+                for part in parts {
+                    if !part.text.is_empty() {
+                        if !prompt.is_empty() {
+                            prompt.push('\n');
+                        }
+                        // Pick across the original messages, before adding generated file paths.
+                        if !part.text[part.quote_bytes..].trim().is_empty() {
+                            body.get_or_insert(prompt.len() + part.quote_bytes);
+                        } else if part.quote_bytes > 0 {
+                            quote.get_or_insert(prompt.len());
+                        }
+                        prompt.push_str(&part.text);
+                    }
+                    for attachment in &part.attachments {
                         let result = attachment
                             .save_for_prompt(&agent.home_dir, images.len() < 4)
                             .await;
@@ -538,17 +553,29 @@ async fn execute_job(
                             }
                         }
                     }
-                };
-                if !queue::download(shared, &job.turn, shutdown, save).await {
+                }
+            };
+            if job.has_files() {
+                if !queue::download(shared, &job.turn, save).await {
                     return "cancelled";
                 }
+            } else {
+                save.await;
             }
             // Start typing first, but a slow IM endpoint must not delay
             // registering the prompt for /stop.
             let typing_slot = job.schedule.is_none() && channel.typing_uses_reply(&chat);
             let sequence = Arc::new(AtomicUsize::new(usize::from(typing_slot)));
             let approval = approvals::callback(shared, &job, sequence.clone(), shutdown);
+            let (progress, send) = if job.schedule.is_none() && chat.chat_type == ChatType::Dm {
+                channel.tool_progress(&chat, &mut base).unzip()
+            } else {
+                (None, None)
+            };
             let context = crate::acp::PromptContext {
+                title_start: body.or(quote).unwrap_or(prompt.len()),
+                shutdown: shutdown.clone(),
+                progress,
                 saving_memory: false,
                 images,
                 sender: job
@@ -560,22 +587,39 @@ async fn execute_job(
                 scheduled: job.schedule.as_ref().map(|s| s.policy.clone()),
             };
             let result = {
+                let prompt = async {
+                    let mut request = worker.prompt_with_context(job.chat.clone(), prompt, context);
+                    if let Some(progress) = send {
+                        tokio::select! {
+                            biased;
+                            result = &mut request => return result,
+                            _ = progress => {}
+                        }
+                    }
+                    request.await
+                };
                 let turn = async {
-                    tokio::join!(biased; typing(&job,true), async {
-                        worker.prompt_with_context(job.chat.clone(), prompt,context).await
-                    })
-                    .1
+                    if shutdown.is_cancelled() {
+                        return Ok(TurnResult::Cancelled);
+                    }
+                    tokio::join!(biased; typing(&job,true), prompt).1
                 };
                 tokio::pin!(turn);
                 tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => None,
+                    _ = shutdown.cancelled() => {
+                        // A completed turn can still be waiting for the session
+                        // writer after it stops accepting /stop.
+                        let _ = worker.cancel(chat.clone()).await;
+                        let _ = turn.await;
+                        None
+                    },
                     result = &mut turn => Some(result),
                     _ = refresh_typing(&job), if job.schedule.is_none() && chat.channel==ChannelKind::Weixin => unreachable!(),
                     _ = tokio::time::sleep(job.schedule.as_ref().map_or(Duration::ZERO, |run| run.timeout)), if job.schedule.is_some() => {
                         // Keep the FIFO occupied until the worker cancels or retires the generation.
                         let _=worker.cancel(job.chat.clone()).await;
-                        let _=shutdown.run_until_cancelled(&mut turn).await;
+                        let _=turn.await;
                         return "timeout";
                     }
                 }
@@ -616,7 +660,14 @@ async fn execute_job(
             };
             // Files from every step are still sent. A cut-off reply may have
             // no conclusion yet, so it stays whole.
-            if !partial && agent.reply_mode == crate::config::ReplyMode::Final {
+            let mode = shared
+                .reply_modes
+                .lock()
+                .unwrap()
+                .get(&chat)
+                .copied()
+                .unwrap_or(agent.reply_mode);
+            if !partial && mode == ReplyMode::Final {
                 let (conclusion, hint) = reply.conclusion_with_hint();
                 let (last, _) = crate::media::extract(conclusion, &agent.home_dir);
                 if last.trim() != text.trim() {
@@ -651,67 +702,54 @@ async fn execute_job(
                 }
                 return "delivery failed";
             }
-            if partial {
-                return "failed";
-            }
+            return if partial { "failed" } else { "ok" };
         }
-        JobKind::Model(id) => {
-            let result = tokio::select! {
-                _ = shutdown.cancelled() => return "cancelled",
-                result = worker.model(job.turn.chat, id.clone()) => result,
-            };
-            let text = match result {
-                Ok(info) if id.is_some() => format!("model set to {}", info.current),
-                Ok(info) => format!(
+        JobKind::Resume(n) => worker.resume(job.turn.chat, n, shared.config.reminder_zone()),
+        JobKind::Model(id) => Box::pin(async {
+            let setting = id.is_some();
+            let info = worker.model(job.turn.chat, id).await.context("error")?;
+            Ok(if setting {
+                format!("model set to {}", info.current)
+            } else {
+                format!(
                     "current model: {}\navailable: {}",
                     info.current,
                     info.choices.join(", ")
-                ),
-                Err(error) if error.is::<crate::acp::TurnCancelled>() => return "cancelled",
-                Err(error) => format!("error: {error:#}"),
-            };
-            let _order = shared.replies(chat.channel).reserve(&chat).await;
-            let text = with_notices(text, 0);
-            shared
-                .replies(chat.channel)
-                .record(deliver_text(&channel, &chat, &base, &text, shutdown).await);
-        }
-        JobKind::NewSession => {
-            let result = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => None,
-                result = worker.reset_session(job.turn.chat) => Some(result),
-            };
-            let Some(result) = result else {
-                return "cancelled";
-            };
-            let text = match result {
-                Ok(reset) => {
-                    let mut text = format!("new session started: {}", reset.session_id);
-                    if reset.memory_failed {
-                        text.push_str("\n旧会话记忆未保存或无法确认，请检查权限配置和日志。");
-                    }
-                    text
-                }
-                Err(error) if error.is::<crate::acp::TurnCancelled>() => return "cancelled",
-                Err(error) => format!("error: failed to start new session: {error}"),
-            };
-            let _order = shared.replies(chat.channel).reserve(&chat).await;
-            let text = with_notices(text, 0);
-            shared
-                .replies(chat.channel)
-                .record(deliver_text(&channel, &chat, &base, &text, shutdown).await);
-        }
-    }
+                )
+            })
+        }),
+        JobKind::NewSession => Box::pin(async {
+            let reset = worker
+                .reset_session(job.turn.chat)
+                .await
+                .context("error: failed to start new session")?;
+            let mut text = format!("new session started: {}", reset.session_id);
+            if reset.memory_failed {
+                text.push_str("\n旧会话记忆未保存或无法确认，请检查权限配置和日志。");
+            }
+            Ok(text)
+        }),
+    };
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return "cancelled",
+        result = command => result,
+    };
+    let text = match result {
+        Ok(text) => text,
+        Err(error) if error.is::<crate::acp::TurnCancelled>() => return "cancelled",
+        Err(error) => format!("{error:#}"),
+    };
+    let _order = shared.replies(chat.channel).reserve(&chat).await;
+    let text = with_notices(text, 0);
+    shared
+        .replies(chat.channel)
+        .record(deliver_text(&channel, &chat, &base, &text, shutdown).await);
     "ok"
 }
 
 fn channel_allows(config: &Config, kind: ChannelKind, peer_id: &str) -> bool {
-    let allow_from = match kind {
-        ChannelKind::Weixin => &config.channels.weixin.allow_from,
-        ChannelKind::Qqbot => &config.channels.qqbot.allow_from,
-    };
-    crate::config::admits(allow_from.as_deref(), peer_id)
+    crate::config::admits(config.channels.allow_from(kind), peer_id)
 }
 
 fn phase_name(phase: WorkerPhase) -> &'static str {
@@ -724,7 +762,11 @@ fn phase_name(phase: WorkerPhase) -> &'static str {
 }
 
 fn status_text(shared: &RouterShared, turn: &TurnKey, message: &InboundMessage) -> String {
-    let (elapsed, waiting, own) = shared.queue_snapshot(turn, message);
+    let (elapsed, waiting, own) = shared
+        .lock_queues()
+        .get(turn)
+        .map(|q| q.snapshot(message))
+        .unwrap_or_default();
     let mut details = String::new();
     if shared
         .cleanup_errors
@@ -739,50 +781,32 @@ fn status_text(shared: &RouterShared, turn: &TurnKey, message: &InboundMessage) 
     if let Some(elapsed) = elapsed {
         details.push_str(&format!("\nturn: {}s", elapsed.as_secs()));
     }
-    let (phase, pid, uptime, session, prompting) = match shared.workers.worker(&turn.agent) {
-        Some(worker) => {
-            let status = worker.status(&turn.chat);
-            for warning in worker.storage_warnings(&turn.chat) {
-                details.push('\n');
-                details.push_str(warning);
-            }
-            if own && let Some(plan) = status.plan {
-                details.push_str(&format!("\nplan: {plan}"));
-            }
-            if (own || (elapsed.is_none() && turn.chat == message.chat))
-                && let Some(usage) = status.usage
-            {
-                details.push_str(&format!("\nusage: {usage}"));
-            }
-            let pid = status
-                .pid
-                .map(|pid| pid.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            let uptime = status
-                .uptime
-                .map(|uptime| format!("{uptime:?}"))
-                .unwrap_or_else(|| "-".to_string());
-            let session = status
-                .session_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            (
-                phase_name(status.phase),
-                pid,
-                uptime,
-                session,
-                status.prompting,
-            )
+    let missing = || "-".to_owned();
+    let mut active = elapsed.is_some();
+    let (phase, pid, uptime, session) = if let Some(worker) = shared.workers.worker(&turn.agent) {
+        let status = worker.status(&turn.chat);
+        active |= status.prompting;
+        for warning in worker.storage_warnings(&turn.chat) {
+            details.push('\n');
+            details.push_str(warning);
         }
-        None => (
-            "unavailable",
-            "-".to_string(),
-            "-".to_string(),
-            "-".to_string(),
-            false,
-        ),
+        if own && let Some(plan) = status.plan {
+            details.push_str(&format!("\nplan: {plan}"));
+        }
+        if (own || (elapsed.is_none() && turn.chat == message.chat))
+            && let Some(usage) = status.usage
+        {
+            details.push_str(&format!("\nusage: {usage}"));
+        }
+        (
+            phase_name(status.phase),
+            status.pid.map_or_else(missing, |pid| pid.to_string()),
+            status.uptime.map_or_else(missing, |t| format!("{t:?}")),
+            status.session_id.map_or_else(missing, |id| id.to_string()),
+        )
+    } else {
+        ("unavailable", missing(), missing(), missing())
     };
-    let active = elapsed.is_some() || prompting;
     let mut channels = Vec::new();
     for (kind, name) in [
         (ChannelKind::Weixin, "weixin"),
@@ -809,10 +833,11 @@ fn status_text(shared: &RouterShared, turn: &TurnKey, message: &InboundMessage) 
 async fn handle_stop(
     shared: &RouterShared,
     turn: &TurnKey,
+    message: &InboundMessage,
     shutdown: &CancellationToken,
 ) -> Option<String> {
-    if queue::stop_download(shared, turn) {
-        return Some("cancelled current turn".into());
+    if let Some(reply) = queue::stop_before_prompt(shared, turn, message) {
+        return Some(reply);
     }
     match shared.workers.worker(&turn.agent) {
         None => Some(format!("error: agent `{}` unavailable", turn.agent)),
@@ -875,11 +900,17 @@ fn enqueue_schedule(
                 shared,
                 joinset,
                 Job {
+                    end_batch: true,
+                    wait_until: None,
                     peer_id: None,
                     turn: turn_key(&shared.config, &agent, &deliver),
                     chat: deliver,
                     schedule: Some(run),
-                    kind: JobKind::Prompt(prompt, vec![]),
+                    kind: JobKind::Prompt(vec![PromptPart {
+                        text: prompt,
+                        quote_bytes: 0,
+                        attachments: vec![],
+                    }]),
                     reply_base: ReplyContext::Proactive,
                     channel: channel.clone(),
                 },
@@ -894,7 +925,7 @@ async fn handle_message(
     joinset: &mut JoinSet<()>,
     dedup: &mut DedupCache,
     shutdown: &CancellationToken,
-    message: InboundMessage,
+    mut message: InboundMessage,
 ) {
     let Some(channel) = shared.channels.get(&message.chat.channel).cloned() else {
         tracing::debug!(
@@ -914,7 +945,7 @@ async fn handle_message(
         return;
     }
     if dedup.seen(
-        (message.chat.channel, message.msg_id.clone()),
+        (message.chat.channel, message.msg_id.as_str().into()),
         Instant::now(),
     ) {
         tracing::debug!(
@@ -924,24 +955,22 @@ async fn handle_message(
         return;
     }
 
-    if approvals::handle(shared, &message) {
+    let Ok(Some(turn)) = route(&shared.config, &message) else {
+        tracing::debug!(channel = ?message.chat.channel, "dropping unmatched inbound message");
         return;
-    }
-    let turn = match route(&shared.config, &message) {
-        Ok(Some(turn)) => turn,
-        Ok(None) => {
-            tracing::debug!(
-                channel = ?message.chat.channel,
-                "dropping unmatched inbound message"
-            );
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(error = %error, "dropping message that failed to route");
-            return;
-        }
     };
 
+    let slash = message.text.trim_start().starts_with('/');
+    if slash {
+        queue::boundary(shared, &turn);
+        if approvals::handle(shared, &message, joinset, shutdown) {
+            return;
+        }
+    }
+    let wait = shared.config.attachment_wait_secs;
+    let wait_until =
+        (wait > 0 && !message.attachments.is_empty() && message.text.trim().is_empty())
+            .then(|| tokio::time::Instant::now() + Duration::from_secs(wait.into()));
     let base = reply_base_for(&message);
     let command = if message.attachments.is_empty() {
         parse_command(&message.text)
@@ -950,42 +979,28 @@ async fn handle_message(
     };
     if let Some(request) = recall::request(&shared.config, &message) {
         let scan = request.and_then(|query| recall::start(&shared.config, &turn.agent, query));
-        let stop = shutdown.clone();
-        let chat = message.chat.clone();
-        shared
-            .replies(chat.channel)
-            .spawn(&message.chat, joinset, shutdown, async move {
-                let reply = match scan {
-                    Err(text) => text.into(),
-                    Ok(scan) => scan.await.unwrap_or_else(|_| "本地检索失败。".into()),
-                };
-                deliver_text(&channel, &chat, &base, &reply, &stop).await
-            });
-        return;
+        return shared.reply_when(joinset, shutdown, message.chat, base, async move {
+            match scan {
+                Err(text) => text.into(),
+                Ok(scan) => scan.await.unwrap_or_else(|_| "本地检索失败。".into()),
+            }
+        });
     }
     if message.attachments.is_empty() && reminders::matches(&message.text) {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        let chat = message.chat.clone();
-        let stop = shutdown.clone();
         let requests = shared.reminders.clone();
-        let req = reminders::Request {
-            tool: None,
-            receipt: None,
-            message,
-            agent: turn.agent,
-            reply,
-        };
-        shared
-            .replies(chat.channel)
-            .spawn(&chat.clone(), joinset, shutdown, async move {
-                let _ = requests.try_send(req);
-                let text = rx
-                    .await
-                    .unwrap_or(Err("提醒暂不可用，请稍后再试。"))
-                    .unwrap_or_else(String::from);
-                deliver_text(&channel, &chat, &base, &text, &stop).await
+        return shared.reply_when(joinset, shutdown, message.chat.clone(), base, async move {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let _ = requests.try_send(reminders::Request {
+                tool: None,
+                receipt: None,
+                message,
+                agent: turn.agent,
+                reply,
             });
-        return;
+            rx.await
+                .unwrap_or(Err("提醒暂不可用，请稍后再试。"))
+                .unwrap_or_else(String::from)
+        });
     }
     if message.attachments.is_empty() && message.text.split_whitespace().next() == Some("/last") {
         let dir = shared.config.state_dir.clone();
@@ -1001,95 +1016,89 @@ async fn handle_message(
         );
         return;
     }
-    if let Some(text) = queue::command(shared, &turn, &message) {
-        shared.local_reply(joinset, &message, shutdown, text);
-        return;
-    }
+    let mut reply = |text: String| shared.local_reply(joinset, &message, shutdown, text);
     let kind = match command {
         // Local commands bypass the FIFO while a turn is in flight.
+        Some(SlashCommand::Usage(text)) => return reply(text.into()),
+        Some(SlashCommand::Verbose(arg)) => {
+            return reply(shared.verbose(&turn.agent, &message.chat, &arg).into());
+        }
         Some(SlashCommand::Help) => {
-            shared.local_reply(
-                joinset,
-                &message,
-                shutdown,
-                HELP.replace("{timezone}", shared.config.reminder_zone()),
-            );
-            return;
+            return reply(HELP.replace("{timezone}", shared.config.reminder_zone()));
         }
         Some(SlashCommand::Whoami) => {
             // Shared sessions use a synthetic group key, never the sender's identity.
-            let text = match message.chat.chat_type {
-                crate::types::ChatType::Dm => message.peer_id.as_str(),
-                crate::types::ChatType::Group => "请私聊发送 /whoami 查看自己的 ID。",
-            };
-            shared.local_reply(joinset, &message, shutdown, text);
-            return;
+            return reply(match message.chat.chat_type {
+                ChatType::Dm => message.peer_id.clone(),
+                ChatType::Group => "请私聊发送 /whoami 查看自己的 ID。".into(),
+            });
         }
         Some(SlashCommand::Stop) => {
-            if let Some(text) = handle_stop(shared, &turn, shutdown).await {
-                shared.local_reply(joinset, &message, shutdown, text);
+            if let Some(text) = handle_stop(shared, &turn, &message, shutdown).await {
+                reply(text);
             }
             return;
         }
-        Some(SlashCommand::Status) => {
-            let text = status_text(shared, &turn, &message);
-            shared.local_reply(joinset, &message, shutdown, text);
-            return;
-        }
+        Some(SlashCommand::Status) => return reply(status_text(shared, &turn, &message)),
         Some(SlashCommand::Full) => {
             let state = shared.clone();
-            let stop = shutdown.clone();
-            let chat = message.chat;
-            shared.replies(chat.channel).spawn(&chat.clone(), joinset, shutdown, async move {
-                let text = state.full_replies.get(&chat).unwrap_or_else(|| {
+            return shared.reply_when(joinset, shutdown, message.chat.clone(), base, async move {
+                state.full_replies.get(&message.chat).unwrap_or_else(|| {
                     "没有可查看的全文。这里只保留最近一条省略过内容的回复，重启后清空，更早的请查看 conversations 目录。".into()
-                });
-                deliver_text(&channel, &chat, &base, &text, &stop).await
+                })
             });
-            return;
         }
         Some(SlashCommand::Jobs) => {
-            let lines: Vec<_> = shared
-                .config
-                .schedules
-                .iter()
-                .zip(&shared.statuses)
-                .map(|(job, status)| {
-                    format!(
-                        "{} ({}): {}",
-                        crate::acp::clean_summary(&job.name),
-                        job.agent,
-                        status.describe()
-                    )
-                })
-                .collect();
-            let text = if lines.is_empty() {
+            let mut lines = Vec::new();
+            for (job, status) in shared.config.schedules.iter().zip(&shared.statuses) {
+                let name = crate::acp::clean_summary(&job.name);
+                lines.push(format!("{name} ({}): {}", job.agent, status.describe()));
+            }
+            return reply(if lines.is_empty() {
                 "no scheduled jobs".into()
             } else {
                 lines.join("\n")
-            };
-            shared.local_reply(joinset, &message, shutdown, text);
-            return;
+            });
         }
-        // Model changes and /new are FIFO barriers.
+        // Session commands are FIFO barriers.
+        Some(SlashCommand::Resume(n)) => {
+            if turn.chat.chat_type != ChatType::Dm || turn.chat.chat_id != message.peer_id {
+                return reply("/resume 仅限独立私聊，群聊和共享会话不支持。".into());
+            }
+            JobKind::Resume(n)
+        }
         Some(SlashCommand::New) => JobKind::NewSession,
         Some(SlashCommand::Model(id)) => JobKind::Model(id),
-        None => {
-            let text = match message.quote {
-                Some(quote) => format!("{quote}\n{}", message.text),
-                None => message.text,
+        prompt @ (Some(SlashCommand::Queue(_)) | None) => {
+            if let Some(SlashCommand::Queue(args)) = prompt {
+                if let Some(text) = queue::command(shared, &turn, &message, &args) {
+                    return reply(text);
+                }
+                // Explicitly queued text is data, never a second command.
+                message.text = args;
+            }
+            let (quote_bytes, text) = match message.quote {
+                Some(quote) if message.text.trim().is_empty() => (quote.len(), quote),
+                Some(quote) => (quote.len() + 1, format!("{quote}\n{}", message.text)),
+                None => (0, message.text),
             };
-            JobKind::Prompt(text, message.attachments)
+            JobKind::Prompt(vec![PromptPart {
+                text,
+                quote_bytes,
+                attachments: message.attachments,
+            }])
         }
     };
     let job = Job {
+        end_batch: slash,
+        wait_until,
         peer_id: Some(message.peer_id),
         turn: turn.clone(),
         chat: message.chat.clone(),
         schedule: None,
         kind,
         reply_base: base.clone(),
-        channel: channel.clone(),
+        channel,
     };
     if matches!(
         enqueue(shared, joinset, job, shutdown),
@@ -1099,13 +1108,13 @@ async fn handle_message(
             "busy: queue full for agent `{}`; message dropped, please retry later",
             turn.agent
         );
-        let chat = message.chat;
-        let stop = shutdown.clone();
-        shared
-            .replies(chat.channel)
-            .spawn(&chat.clone(), joinset, shutdown, async move {
-                deliver_text(&channel, &chat, &base, &text, &stop).await
-            });
+        shared.reply_when(
+            joinset,
+            shutdown,
+            message.chat,
+            base,
+            std::future::ready(text),
+        );
     }
 }
 
@@ -1228,6 +1237,7 @@ pub fn build(
             wx_replies: Default::default(),
             qq_replies: Default::default(),
             full_replies: Default::default(),
+            reply_modes: Default::default(),
             approvals: Arc::default(),
             statuses: config.schedules.iter().map(|_| Arc::default()).collect(),
             config,

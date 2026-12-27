@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::BoxFuture;
-use agent_client_protocol::schema::v1::SessionId;
+use agent_client_protocol::schema::v1::{SessionId, ToolCallId, ToolCallStatus, ToolKind};
 use anyhow::Result;
 
 use crate::config::{AgentConfig, Channels};
@@ -96,7 +96,7 @@ pub enum TurnResult {
     Cancelled,
 }
 
-/// Cancellation of a queued /new or /model command has no reply of its
+/// Cancellation of a queued session command has no reply of its
 /// own. The router already acknowledged /stop.
 #[derive(Debug)]
 pub(crate) struct TurnCancelled;
@@ -133,8 +133,15 @@ pub(crate) struct Scheduled {
     pub skipped: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// Only an initial tool call supplies a kind. Updates can complete that call by ID.
+pub type ToolObserver =
+    Box<dyn FnMut(&ToolCallId, Option<ToolKind>, Option<ToolCallStatus>) + Send + Sync>;
+
 #[derive(Default)]
 pub struct PromptContext {
+    pub(crate) title_start: usize,
+    pub(crate) shutdown: tokio_util::sync::CancellationToken,
+    pub(crate) progress: Option<ToolObserver>,
     pub(crate) saving_memory: bool,
     pub(crate) images: Vec<crate::media::PromptImage>,
     pub(crate) sender: Option<String>,
@@ -168,6 +175,14 @@ pub trait ResidentWorker: Send + Sync {
     }
     fn model(&self, _chat: ChatKey, _id: Option<String>) -> BoxFuture<'_, Result<ModelInfo>> {
         Box::pin(async { anyhow::bail!("model selection unsupported by this worker") })
+    }
+    fn resume<'a>(
+        &'a self,
+        _chat: ChatKey,
+        _number: Option<usize>,
+        _timezone: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async { anyhow::bail!("当前 agent 不支持恢复会话。") })
     }
     fn storage_warnings(&self, _chat: &ChatKey) -> Vec<&'static str> {
         Vec::new()

@@ -177,6 +177,7 @@ fn make_route(chat_id: Option<&str>, peer_id: Option<&str>) -> crate::config::Ro
 
 fn precedence_config() -> Config {
     let mut config = Config {
+        attachment_wait_secs: 5,
         timezone: None,
         schedules: vec![],
         log_level: "info".into(),
@@ -196,7 +197,9 @@ fn precedence_config() -> Config {
 
 #[test]
 fn route_precedence_chat_then_peer_then_channel_then_global() {
-    let config = precedence_config();
+    let mut config = precedence_config();
+    // A peer match must not shadow a later exact chat match.
+    config.agents.reverse();
 
     let msg = inbound(
         ChannelKind::Weixin,
@@ -294,9 +297,23 @@ fn parse_command_matches_exact_trimmed_commands_only() {
         parse_command("/model\tprovider/model "),
         Some(SlashCommand::Model(Some("provider/model".into())))
     );
-    assert_eq!(parse_command("/models"), None);
+    for (alias, canonical) in [
+        ("/reset", "/new"),
+        ("/models", "/model"),
+        ("/commands", "/help"),
+        ("/sessions", "/resume"),
+        ("/sessions 5", "/resume 5"),
+        ("/id", "/whoami"),
+        ("/cron", "/jobs"),
+        ("/cron list", "/jobs"),
+        ("/q rm 2", "/queue rm 2"),
+        ("/v full", "/verbose full"),
+    ] {
+        assert_ne!(parse_command(alias), None, "{alias}");
+        assert_eq!(parse_command(alias), parse_command(canonical));
+    }
     assert_eq!(parse_command("/NEW"), None);
-    assert_eq!(parse_command("/new please"), None);
+    assert!(parse_command("/new please").is_some());
     assert_eq!(parse_command("/status quo"), None);
     assert_eq!(parse_command("say /new"), None);
     assert_eq!(parse_command(""), None);
@@ -375,12 +392,12 @@ fn chunks_prefers_whitespace_and_is_lossless() {
 fn dedup_cache_detects_duplicates_per_channel() {
     let mut cache = DedupCache::new(Duration::from_secs(60), 16);
     let now = Instant::now();
-    let key = (ChannelKind::Weixin, "m1".to_string());
+    let key: DedupKey = (ChannelKind::Weixin, "m1".into());
     assert!(!cache.seen(key.clone(), now));
     assert!(cache.seen(key.clone(), now + Duration::from_secs(1)));
     // The same msg_id on the other channel is independent.
-    assert!(!cache.seen((ChannelKind::Qqbot, "m1".to_string()), now));
-    assert!(cache.seen((ChannelKind::Qqbot, "m1".to_string()), now));
+    assert!(!cache.seen((ChannelKind::Qqbot, "m1".into()), now));
+    assert!(cache.seen((ChannelKind::Qqbot, "m1".into()), now));
 }
 
 #[test]
@@ -388,7 +405,7 @@ fn dedup_cache_expires_after_ttl() {
     let ttl = Duration::from_secs(60);
     let mut cache = DedupCache::new(ttl, 16);
     let t0 = Instant::now();
-    let key = (ChannelKind::Weixin, "m1".to_string());
+    let key: DedupKey = (ChannelKind::Weixin, "m1".into());
     assert!(!cache.seen(key.clone(), t0));
     assert!(cache.seen(key.clone(), t0 + ttl - Duration::from_nanos(1)));
     // At (and after) the TTL the id may be reused.
@@ -401,7 +418,7 @@ fn dedup_cache_expires_after_ttl() {
 fn dedup_cache_evicts_oldest_first_at_capacity() {
     let mut cache = DedupCache::new(Duration::from_secs(600), 3);
     let now = Instant::now();
-    let key = |id: &str| (ChannelKind::Weixin, id.to_string());
+    let key = |id: &str| (ChannelKind::Weixin, id.into());
     assert!(!cache.seen(key("a"), now));
     assert!(!cache.seen(key("b"), now));
     assert!(!cache.seen(key("c"), now));
@@ -425,12 +442,17 @@ fn dedup_keeps_complete_platform_ids_without_confusing_prefixes_or_channels() {
     let prefix = "z".repeat(256 * 1024);
     for channel in [ChannelKind::Weixin, ChannelKind::Qqbot] {
         for tail in ["x", "y"] {
-            let key = (channel, format!("{prefix}{tail}"));
+            let key = (channel, Arc::from(format!("{prefix}{tail}").as_str()));
             assert!(!cache.seen(key.clone(), t));
             assert!(cache.seen(key, t));
         }
     }
     assert_eq!(cache.len(), 4);
+    // The expiry queue and index should share each full platform ID.
+    for (key, _) in &cache.order {
+        let (indexed, _) = cache.entries.get_key_value(key).unwrap();
+        assert_eq!(key.1.as_ptr(), indexed.1.as_ptr());
+    }
     assert!(
         cache
             .order
@@ -440,20 +462,34 @@ fn dedup_keeps_complete_platform_ids_without_confusing_prefixes_or_channels() {
 }
 
 #[test]
+fn dedup_reinsertion_survives_expiry_of_an_older_queue_entry() {
+    let ttl = Duration::from_secs(10);
+    let mut cache = DedupCache::new(ttl, 2);
+    let start = Instant::now();
+    let key = |s: &str| (ChannelKind::Weixin, s.into());
+    // If the clock steps back, the head may expire later than its successor.
+    assert!(!cache.seen(key("a"), start + Duration::from_secs(2)));
+    assert!(!cache.seen(key("b"), start));
+    assert!(!cache.seen(key("b"), start + ttl));
+    assert!(cache.seen(key("b"), start + ttl + Duration::from_secs(3)));
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
 fn dedup_cache_defaults_match_spec() {
     assert_eq!(DEDUP_TTL, Duration::from_secs(600));
     assert_eq!(DEDUP_CAPACITY, 4096);
     let mut cache = DedupCache::default();
     let now = Instant::now();
     for i in 0..DEDUP_CAPACITY {
-        assert!(!cache.seen((ChannelKind::Weixin, format!("m{i}")), now));
+        assert!(!cache.seen((ChannelKind::Weixin, format!("m{i}").into()), now));
     }
     assert_eq!(cache.len(), DEDUP_CAPACITY);
-    assert!(cache.seen((ChannelKind::Weixin, "m0".to_string()), now));
-    assert!(!cache.seen((ChannelKind::Weixin, "overflow".to_string()), now));
+    assert!(cache.seen((ChannelKind::Weixin, "m0".into()), now));
+    assert!(!cache.seen((ChannelKind::Weixin, "overflow".into()), now));
     assert_eq!(cache.order.capacity(), DEDUP_CAPACITY);
     assert_eq!(cache.len(), DEDUP_CAPACITY);
-    assert!(!cache.seen((ChannelKind::Weixin, "m0".to_string()), now));
+    assert!(!cache.seen((ChannelKind::Weixin, "m0".into()), now));
 }
 
 // ---- fakes ------------------------------------------------------------
@@ -763,6 +799,7 @@ async fn permission_ask_timeout_and_failed_delivery() {
         chat: chat(ChannelKind::Weixin, ChatType::Dm, "original"),
         peer: "alice".into(),
         base: ReplyContext::Weixin {
+            run_id: None,
             context_token: None,
         },
         sequence: Arc::default(),
@@ -796,6 +833,7 @@ async fn permission_ask_timeout_and_failed_delivery() {
 
 fn router_config() -> Config {
     Config {
+        attachment_wait_secs: 5,
         timezone: None,
         schedules: vec![],
         log_level: "info".into(),
@@ -987,7 +1025,10 @@ async fn corrupted_schedule_journal_is_preserved_without_taking_down_chat_or_rem
     config.state_dir = dir.path().into();
     let mut job = state_test_job();
     job.every_secs = None;
-    job.cron = Some("* * * * *".into());
+    // A missed tick is always inside the catch-up window. The next live
+    // tick must not land between baseline creation and the first poll.
+    let minute = (std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() / 60 + 30) % 60;
+    job.cron = Some(format!("{minute} * * * *"));
     job.catch_up_secs = Some(86400);
     config.schedules.push(job);
     let channel = FakeChannel::new(ChannelKind::Weixin, 2000);
@@ -1043,7 +1084,8 @@ async fn schedule_write_outage_skips_claim_notifies_once_and_recovers() {
     send_dm(&tx, channel.kind(), "me", "j", "/jobs").await;
     wait_until(|| channel.any_text_containing("重试")).await;
     drop(outage);
-    wait_until(|| {
+    // The backoff now spans 32–60 virtual seconds. Poll on that clock.
+    advance_until(1, || {
         std::fs::read_to_string(&journal)
             .unwrap()
             .contains("skipped")
@@ -1212,19 +1254,19 @@ async fn quotes_only_join_prompts_and_never_turn_into_commands() {
     let (tx, stop, task) = spawn_default(&worker, &channel);
     send_dm(&tx, kind, "me", "0", "block").await;
     wait_until(|| worker.started_texts().len() == 1).await;
-    for (id, text) in [("1", "/stop"), ("2", "hello"), ("3", "[语音转文字] /new")] {
+    // Queue both messages before cancelling so the batch is deterministic.
+    for (id, text) in [("1", "hello"), ("2", "[语音转文字] /new"), ("3", "/stop")] {
         let mut m = dm(kind, "me", id, text);
         m.quote = Some("[引用: /new]".into());
         tx.send(m).await.unwrap();
     }
-    wait_until(|| channel.texts().len() == 3).await;
+    wait_until(|| channel.texts().len() == 2).await;
     assert_eq!(channel.texts()[0], "cancelled current turn");
     assert_eq!(
         worker.started_texts(),
         [
             "block",
-            "[引用: /new]\nhello",
-            "[引用: /new]\n[语音转文字] /new"
+            "[引用: /new]\nhello\n[引用: /new]\n[语音转文字] /new"
         ]
     );
     assert_eq!(worker.new_calls.load(Ordering::Relaxed), 0);
@@ -1579,7 +1621,8 @@ async fn help_is_local_while_busy_and_respects_admission() {
         "/model",
         "/model <id>",
         "/queue",
-        "/clear",
+        "/queue clear",
+        "/verbose",
         "/approve CODE",
         "/deny CODE",
         "/remind ",
@@ -1624,11 +1667,12 @@ async fn whoami_uses_only_the_admitted_dm_sender_even_when_shared_and_busy() {
 
     let mut request = dm(wx.kind(), "me@im.wechat", "2", " /whoami\t");
     request.reply_context = Some(ReplyContext::Weixin {
+        run_id: None,
         context_token: Some("private-token".into()),
     });
     for message in [
         request,
-        dm(qq.kind(), "stranger", "3", "/whoami"),
+        dm(qq.kind(), "stranger", "3", "/id"),
         inbound(
             qq.kind(),
             ChatType::Dm,
@@ -1637,14 +1681,7 @@ async fn whoami_uses_only_the_admitted_dm_sender_even_when_shared_and_busy() {
             "3",
             "/whoami",
         ),
-        inbound(
-            qq.kind(),
-            ChatType::Group,
-            "group",
-            "member",
-            "4",
-            "/whoami",
-        ),
+        inbound(qq.kind(), ChatType::Group, "group", "member", "4", "/id"),
         dm(wx.kind(), "me@im.wechat", "5", "/status"),
     ] {
         tx.send(message).await.unwrap();
@@ -1665,11 +1702,279 @@ async fn whoami_uses_only_the_admitted_dm_sender_even_when_shared_and_busy() {
     finish_router(token, handle).await;
 }
 
+fn pending_file(kind: ChannelKind, peer: &str, id: &str) -> InboundMessage {
+    let mut message = dm(kind, peer, id, "");
+    message
+        .attachments
+        .push(crate::types::InboundAttachment::unavailable(
+            &reqwest::Client::new(),
+        ));
+    message
+}
+
+#[tokio::test(start_paused = true)]
+async fn attachment_waits_for_text_preserves_quotes_and_uses_last_qq_id() {
+    let worker = FakeWorker::new(false);
+    let kind = ChannelKind::Qqbot;
+    let ch = FakeChannel::new(kind, 4096);
+    let (tx, stop, handle) = spawn_default(&worker, &ch);
+    for (id, quote) in [("1", "image A"), ("1", "duplicate"), ("2", "image B")] {
+        let mut msg = pending_file(kind, "me", id);
+        msg.quote = Some(quote.into());
+        tx.send(msg).await.unwrap();
+    }
+    // An unrelated chat is a barrier for the router, not for this FIFO.
+    send_dm(&tx, kind, "other", "3", "now").await;
+    advance_until(0, || ch.any_text_containing("echo:now")).await;
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(worker.started_texts(), ["now"]);
+    let mut msg = dm(kind, "me", "4", "compare");
+    msg.quote = Some("question".into());
+    tx.send(msg).await.unwrap();
+    advance_until(0, || !ch.texts_for_chat("me").is_empty()).await;
+    assert_eq!(
+        worker.started_texts(),
+        [
+            "now",
+            "image A\n[Attachment could not be saved]\nimage B\n[Attachment could not be saved]\nquestion\ncompare"
+        ]
+    );
+    let sent = ch.texts_for_chat("me");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("2 个附件未保存"));
+    assert!(
+        matches!(&ch.sent.lock().unwrap().last().unwrap().reply_context,ReplyContext::Qqbot {msg_id,msg_seq:1} if msg_id=="4")
+    );
+    finish_router(stop, handle).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn attachment_wait_counts_as_waiting_clear_stop_and_shutdown_do_not_run_it() {
+    let kind = ChannelKind::Weixin;
+    let ch = FakeChannel::new(kind, 4096);
+    let worker = FakeWorker::new(false);
+    let (tx, stop, handle) = spawn_default(&worker, &ch);
+    tx.send(pending_file(kind, "me", "1")).await.unwrap();
+    for (id, command) in [
+        ("2", "/queue"),
+        ("3", "/status"),
+        ("4", "/stop"),
+        ("5", "/queue clear"),
+    ] {
+        send_dm(&tx, kind, "me", id, command).await;
+    }
+    advance_until(0, || ch.texts().len() >= 4).await;
+    for needle in [
+        "排队 1 条",
+        "[附件]",
+        "active: false\nwaiting: 1",
+        "已取消 1 条",
+        "已清理 0",
+    ] {
+        assert!(ch.any_text_containing(needle), "{needle} {:?}", ch.texts());
+    }
+    send_dm(&tx, kind, "me", "6", "continue").await;
+    advance_until(0, || ch.any_text_containing("echo:continue")).await;
+    tx.send(pending_file(kind, "me", "7")).await.unwrap();
+    send_dm(&tx, kind, "me", "8", "/queue").await;
+    advance_until(0, || ch.texts().len() >= 6).await;
+    finish_router(stop, handle).await;
+    assert_eq!(worker.started_texts(), ["continue"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn attachment_deadline_slides_up_to_three_intervals_and_never_crosses_commands() {
+    let kind = ChannelKind::Weixin;
+    let ch = FakeChannel::new(kind, 4096);
+    let worker = FakeWorker::new(false);
+    let (tx, stop, handle) = spawn_default(&worker, &ch);
+    for i in 0..4 {
+        if i > 0 {
+            tokio::time::advance(Duration::from_secs(4)).await;
+        }
+        tx.send(pending_file(kind, "me", &format!("file{i}")))
+            .await
+            .unwrap();
+        send_dm(&tx, kind, "other", &format!("marker{i}"), "/whoami").await;
+        advance_until(0, || ch.texts_for_chat("other").len() > i).await;
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    send_dm(&tx, kind, "me", "3", "/queue").await;
+    advance_until(0, || ch.any_text_containing("排队")).await;
+    assert!(worker.started_texts().is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    advance_until(0, || !worker.started_texts().is_empty()).await;
+    assert_eq!(
+        worker.started_texts(),
+        [["[Attachment could not be saved]"; 4].join("\n")]
+    );
+    tx.send(pending_file(kind, "me", "4")).await.unwrap();
+    send_dm(&tx, kind, "me", "5", "/help").await;
+    send_dm(&tx, kind, "me", "6", "after").await;
+    advance_until(5, || ch.any_text_containing("echo:after")).await;
+    assert_eq!(
+        &worker.started_texts()[1..],
+        ["[Attachment could not be saved]", "after"]
+    );
+    finish_router(stop, handle).await;
+}
+
+#[tokio::test]
+async fn busy_batch_respects_sender_chat_command_and_quote_boundaries() {
+    let kind = ChannelKind::Qqbot;
+    let worker = FakeWorker::new(false);
+    let ch = FakeChannel::new(kind, 4096);
+    let mut config = router_config();
+    config.agents[0].session_scope = crate::config::SessionScope::Shared;
+    let (tx, stop, handle) = spawn_router(config, pool_with(&worker), vec![ch.clone()]);
+    send_dm(&tx, kind, "me", "start", "block").await;
+    wait_until(|| !worker.started_texts().is_empty()).await;
+    for (i, (room, sender, text)) in [
+        ("r", "a", "first"),
+        ("r", "a", "second"),
+        ("r", "b", "foreign"),
+        ("s", "b", "other"),
+        ("s", "b", "/unknown"),
+        ("s", "b", "before"),
+        ("s", "b", "/status"),
+        ("s", "b", "after"),
+        ("s", "b", "/new"),
+        ("s", "b", "last"),
+        ("s", "b", "input"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut msg = inbound(kind, ChatType::Group, room, sender, &i.to_string(), text);
+        if i < 2 {
+            msg.quote = Some(format!("q{i}"));
+        }
+        tx.send(msg).await.unwrap();
+    }
+    send_dm(&tx, kind, "me", "barrier", "/status").await;
+    wait_until(|| ch.any_text_containing("waiting: 10")).await;
+    worker.gate.notify_one();
+    wait_until(|| ch.any_text_containing("input")).await;
+    assert_eq!(
+        worker.started_texts(),
+        [
+            "block",
+            "q0\nfirst\nq1\nsecond",
+            "foreign",
+            "other",
+            "/unknown",
+            "before",
+            "after",
+            "last\ninput"
+        ]
+    );
+    assert_eq!(worker.new_calls.load(Ordering::SeqCst), 1);
+    let sent = ch
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|m| m.text.contains("first"))
+        .map(|m| m.reply_context.clone())
+        .unwrap();
+    assert!(matches!(sent,ReplyContext::Qqbot{msg_id,..} if msg_id=="1"));
+    finish_router(stop, handle).await;
+}
+
+#[tokio::test]
+async fn busy_batch_limits_bytes_and_keeps_oversize_input_intact() {
+    let kind = ChannelKind::Weixin;
+    let ch = FakeChannel::new(kind, 65536);
+    let worker = FakeWorker::new(false);
+    let (tx, stop, handle) = spawn_default(&worker, &ch);
+    send_dm(&tx, kind, "me", "0", "block").await;
+    wait_until(|| !worker.started_texts().is_empty()).await;
+    let large = "猫".repeat(6000);
+    let almost = "x".repeat(16382);
+    for (i, text) in [almost.as_str(), "1", "2", &large, "a", "b"]
+        .into_iter()
+        .enumerate()
+    {
+        send_dm(&tx, kind, "me", &format!("q{i}"), text).await;
+    }
+    send_dm(&tx, kind, "me", "s", "/status").await;
+    wait_until(|| ch.any_text_containing("waiting: 6")).await;
+    worker.gate.notify_one();
+    wait_until(|| {
+        ch.any_text_containing("b") && ch.texts().last().is_some_and(|s| s.ends_with('b'))
+    })
+    .await;
+    assert_eq!(
+        worker.started_texts(),
+        ["block", &format!("{almost}\n1"), "2", &large, "a\nb"]
+    );
+    finish_router(stop, handle).await;
+}
+
+#[test]
+fn attachment_wait_configuration_accepts_zero_and_custom_seconds() {
+    for value in ["0", "2", "5"] {
+        let text = format!("attachment_wait_secs = {value}\nagents=[]");
+        assert_eq!(
+            toml::from_str::<Config>(&text)
+                .unwrap()
+                .attachment_wait_secs
+                .to_string(),
+            value
+        );
+    }
+    assert!(toml::from_str::<Config>("attachment_wait_secs = -1\nagents=[]").is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_batch_stops_at_scheduled_work_and_keeps_its_own_reply_context() {
+    let mut cfg = router_config();
+    let mut timer = state_test_job();
+    timer.every_secs = Some(30);
+    cfg.schedules.push(timer);
+    let kind = ChannelKind::Weixin;
+    let worker = FakeWorker::new(false);
+    let ch = FakeChannel::new(kind, 4096);
+    let (tx, stop, handle) = spawn_router(cfg, pool_with(&worker), vec![ch.clone()]);
+    send_dm(&tx, kind, "me", "start", "block").await;
+    advance_until(0, || !worker.started_texts().is_empty()).await;
+    send_dm(&tx, kind, "me", "a", "A").await;
+    send_dm(&tx, kind, "me", "b", "B").await;
+    send_dm(&tx, kind, "other", "q", "/whoami").await;
+    advance_until(0, || ch.any_text_containing("other")).await;
+    // Observe the timer from another chat to avoid separating A/B and C/D.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut queried = 0;
+    while !ch.any_text_containing("nightly (a1): running") {
+        assert!(Instant::now() < deadline);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        queried += 1;
+        send_dm(&tx, kind, "other", &format!("s{queried}"), "/jobs").await;
+        advance_until(0, || ch.texts_for_chat("other").len() > queried).await;
+    }
+    send_dm(&tx, kind, "me", "c", "C").await;
+    send_dm(&tx, kind, "me", "d", "D").await;
+    send_dm(&tx, kind, "me", "end", "/status").await;
+    advance_until(0, || ch.any_text_containing("waiting: 5")).await;
+    worker.gate.notify_one();
+    advance_until(0, || ch.any_text_containing("C\nD")).await;
+    assert_eq!(worker.started_texts(), ["block", "A\nB", "timer", "C\nD"]);
+    assert!(
+        ch.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.text == "echo:timer" && matches!(m.reply_context, ReplyContext::Proactive))
+    );
+    finish_router(stop, handle).await;
+}
+
 #[tokio::test]
 async fn attachment_only_prompt_and_native_reply() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = tempfile::tempdir().unwrap();
     let mut config = router_config();
+    config.attachment_wait_secs = 0;
     config.agents[0].home_dir = dir.path().into();
     let worker = FakeWorker::new(false);
     let channel = FakeChannel::new(ChannelKind::Qqbot, 100);
@@ -1800,6 +2105,7 @@ async fn weixin_reply_reuses_context_token_and_missing_token_is_none() {
     let mut first = dm(ChannelKind::Weixin, "peer-1", "w1", "long-text");
     // Fake worker returns a fixed long text for "long-text" prompts.
     first.reply_context = Some(ReplyContext::Weixin {
+        run_id: None,
         context_token: Some("ctx-123".into()),
     });
     tx.send(first).await.unwrap();
@@ -1812,7 +2118,7 @@ async fn weixin_reply_reuses_context_token_and_missing_token_is_none() {
     let sent = channel.sent.lock().unwrap();
     for message in &sent[..4] {
         match &message.reply_context {
-            ReplyContext::Weixin { context_token } => {
+            ReplyContext::Weixin { context_token, .. } => {
                 assert_eq!(context_token.as_deref(), Some("ctx-123"));
             }
             _ => panic!("expected weixin reply context"),
@@ -1822,7 +2128,7 @@ async fn weixin_reply_reuses_context_token_and_missing_token_is_none() {
     assert_eq!(text, "1234567890ABCDEF");
     for message in &sent[4..] {
         match &message.reply_context {
-            ReplyContext::Weixin { context_token } => {
+            ReplyContext::Weixin { context_token, .. } => {
                 assert_eq!(context_token, &None);
             }
             _ => panic!("expected weixin reply context"),
@@ -2079,8 +2385,16 @@ async fn queue_overflow_replies_busy_and_drops_the_message() {
     assert_eq!(worker.started_texts(), vec!["block first"]);
 
     worker.gate.notify_one();
-    wait_until(|| channel.any_text_containing("echo:queued-31")).await;
-    assert_eq!(worker.started_texts().len(), 33);
+    wait_until(|| channel.any_text_containing("queued-31")).await;
+    let queued = worker.started_texts();
+    assert_eq!(queued.len(), 5);
+    assert_eq!(
+        queued[1..].join("\n"),
+        (0..32)
+            .map(|i| format!("queued-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     assert!(!worker.started_texts().iter().any(|t| t == "overflow"));
     finish_router(token, handle).await;
 }
@@ -2228,6 +2542,7 @@ async fn failed_outbox_save_still_allows_the_owner_to_recover_the_dated_disk_cop
     let outage = crate::storage_faults::inject(&path, crate::storage_faults::Fault::DiskFull);
     channel.set_fail_remaining(1);
     send_dm(&tx, channel.kind(), "alice", "1", "undelivered").await;
+    wait_until(|| outage.writes() == 1).await;
     send_dm(&tx, channel.kind(), "alice", "2", "next").await;
     wait_until(|| channel.any_text_containing("echo:next")).await;
     drop(outage);
@@ -2297,6 +2612,7 @@ async fn outbox_records_failed_dm_without_media_or_reply_credentials() {
         "answer\n见 /private/file\nMEDIA:/private/file",
     );
     msg.reply_context = Some(ReplyContext::Weixin {
+        run_id: None,
         context_token: Some("secret".into()),
     });
     tx.send(msg).await.unwrap();
@@ -2356,9 +2672,9 @@ async fn unknown_slash_text_is_an_ordinary_prompt() {
     let channel = FakeChannel::new(ChannelKind::Weixin, 100);
     let (tx, token, handle) = spawn_default(&worker, &channel);
     send_dm(&tx, ChannelKind::Weixin, "peer", "m1", "/hello").await;
-    send_dm(&tx, ChannelKind::Weixin, "peer", "m2", "/new please").await;
+    send_dm(&tx, ChannelKind::Weixin, "peer", "m2", "/compact please").await;
     wait_until(|| channel.texts().len() == 2).await;
-    assert_eq!(channel.texts(), vec!["echo:/hello", "echo:/new please"]);
+    assert_eq!(channel.texts(), vec!["echo:/hello", "echo:/compact please"]);
     assert_eq!(worker.new_calls.load(Ordering::SeqCst), 0);
     finish_router(token, handle).await;
 }
@@ -2665,10 +2981,10 @@ async fn queue_clear_frees_capacity_preserving_active_and_foreign_fifo() {
         send_dm(&tx, k, "me", &i.to_string(), "drop").await;
     }
     for msg in [
-        inbound(k, ChatType::Group, "room", "me", "g", "/clear"),
-        dm(k, "me", "clear", "/clear"),
+        inbound(k, ChatType::Group, "room", "me", "g", "/q clear"),
+        dm(k, "me", "clear", "/q clear"),
         dm(k, "me", "after", "accepted"),
-        dm(k, "me", "clear", "/clear"),
+        dm(k, "me", "clear", "/queue clear"),
         dm(k, "me", "status", "/status"),
     ] {
         tx.send(msg).await.unwrap();
@@ -2846,4 +3162,244 @@ async fn queue_progress_once_private_proactive_preserves_reply() {
     assert!(matches!(&ch.sent.lock().unwrap()[1].reply_context,
             ReplyContext::Qqbot { msg_id, msg_seq: 1 } if msg_id == "1"));
     finish_router(token, handle).await;
+}
+
+#[tokio::test]
+async fn command_migration_preserves_queue_and_refuses_ambiguous_operations() {
+    let worker = FakeWorker::new(false);
+    let k = ChannelKind::Qqbot;
+    let ch = FakeChannel::new(k, 4000);
+    let (tx, stop, handle) = spawn_default(&worker, &ch);
+    send_dm(&tx, k, "me", "0", "block").await;
+    wait_until(|| worker.started_texts() == ["block"]).await;
+    for (i, text) in [
+        "queued",
+        "/clear",
+        "/new title",
+        "/reset first",
+        "/cron remove 1",
+        "/cron list",
+        "/q list",
+        "/reset",
+        "/compact",
+        "/status",
+    ]
+    .iter()
+    .enumerate()
+    {
+        send_dm(&tx, k, "me", &format!("c{i}"), text).await;
+    }
+    wait_until(|| ch.any_text_containing("waiting:")).await;
+    let replies = ch.texts();
+    assert!(replies[0].contains("/queue clear") && replies[0].contains("/new"));
+    assert!(replies[1..3].iter().all(|s| s.contains("用法")));
+    assert!(replies[3].contains("不支持"));
+    assert!(replies[4].contains("no scheduled jobs"));
+    assert!(replies[5].contains("1. queued"));
+    assert!(replies[6].contains("waiting: 3"));
+    assert_eq!(worker.new_calls.load(Ordering::Relaxed), 0);
+    worker.gate.notify_one();
+    wait_until(|| ch.any_text_containing("echo:/compact")).await;
+    assert_eq!(worker.started_texts(), ["block", "queued", "/compact"]);
+    assert_eq!(worker.new_calls.load(Ordering::Relaxed), 1);
+    finish_router(stop, handle).await;
+}
+
+#[tokio::test]
+async fn queue_alias_rm_counts_only_owned_messages_and_never_reparses_text() {
+    let k = ChannelKind::Qqbot;
+    let worker = FakeWorker::new(false);
+    let ch = FakeChannel::new(k, 4000);
+    let mut cfg = router_config();
+    cfg.agents[0].session_scope = crate::config::SessionScope::Shared;
+    let (tx, stop, handle) = spawn_router(cfg, pool_with(&worker), vec![ch.clone()]);
+    send_dm(&tx, k, "me", "0", "block").await;
+    wait_until(|| worker.started_texts() == ["block"]).await;
+    for msg in [
+        dm(k, "other", "1", "secret"),
+        dm(k, "me", "2", "left"),
+        dm(k, "me", "3", "/reset"),
+        dm(k, "me", "4", "right"),
+        dm(k, "me", "5", "/q rm 2"),
+        dm(k, "me", "6", "/queue rm 0"),
+        dm(k, "me", "7", "/q rm 3"),
+        dm(k, "me", "8", "/queue /reset"),
+        dm(k, "me", "9", "/q /stop"),
+        dm(k, "me", "10", "/q list"),
+        inbound(k, ChatType::Group, "room", "me", "11", "/q ignored"),
+        dm(k, "me", "12", "/status"),
+    ] {
+        tx.send(msg).await.unwrap();
+    }
+    wait_until(|| ch.any_text_containing("waiting:")).await;
+    let own = ch.texts_for_chat("me");
+    assert_eq!(own.len(), 5, "{own:?}");
+    assert!(own[0].contains("已移除"));
+    assert!(own[1..3].iter().all(|s| s.contains("编号")));
+    assert!(own[3].contains("1. left\n2. right\n3. /reset\n4. /stop"));
+    assert!(!own.join("").contains("secret"));
+    assert!(own[4].contains("waiting: 5"));
+    wait_until(|| !ch.texts_for_chat("room").is_empty()).await;
+    assert!(ch.texts_for_chat("room")[0].contains("私聊"));
+    worker.gate.notify_one();
+    wait_until(|| ch.any_text_containing("echo:/stop")).await;
+    assert_eq!(
+        worker.started_texts(),
+        ["block", "secret", "left", "right", "/reset", "/stop"]
+    );
+    assert_eq!(worker.new_calls.load(Ordering::Relaxed), 0);
+    finish_router(stop, handle).await;
+}
+
+#[tokio::test]
+async fn queue_modes_and_invalid_subcommands_are_never_prompts() {
+    let k = ChannelKind::Weixin;
+    let worker = FakeWorker::new(false);
+    let ch = FakeChannel::new(k, 2000);
+    let (tx, stop, handle) = spawn_default(&worker, &ch);
+    for (i, word) in [
+        "steer",
+        "steering",
+        "followup",
+        "follow-ups",
+        "followups",
+        "collect",
+        "coalesce",
+        "interrupt",
+        "interrupts",
+        "abort",
+        "reset",
+        "default",
+        "STEER debounce:2s",
+        "cap=3",
+        "drop:old",
+        "debounce:2s",
+        "backlog",
+        "edit 2 xyz",
+        "move 1 2",
+        "clear accidental",
+        "rm +1",
+        "rm one",
+        "list 1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        send_dm(&tx, k, "me", &i.to_string(), &format!("/q {word}")).await;
+        wait_until(|| ch.texts().len() > i).await;
+        let reply = &ch.texts()[i];
+        assert!(
+            ["不支持", "用法", "编号"].iter().any(|s| reply.contains(s)),
+            "{word}: {reply}"
+        );
+    }
+    assert!(worker.started_texts().is_empty());
+    finish_router(stop, handle).await;
+}
+
+#[tokio::test]
+async fn verbose_is_per_real_chat_even_with_a_shared_session_and_resets_on_restart() {
+    let k = ChannelKind::Weixin;
+    let worker = FakeWorker::new(false);
+    let ch = FakeChannel::new(k, 2000);
+    let start = || {
+        let mut cfg = router_config();
+        cfg.agents[0].session_scope = crate::config::SessionScope::Shared;
+        cfg.agents[0].reply_mode = crate::config::ReplyMode::All;
+        spawn_router(cfg, pool_with(&worker), vec![ch.clone()])
+    };
+    let (tx, stop, handle) = start();
+    for (i, (who, text, expected)) in [
+        ("me", "/verbose", "all"),
+        ("me", "/v off", "final"),
+        ("me", "/v unknown", "用法"),
+        ("me", "/verbose", "final"),
+        ("me", "steps:A|B", "B"),
+        ("other", "steps:A|B", "A"),
+        ("me", "/v on", "all"),
+        ("me", "/verbose new", "all"),
+        ("me", "/verbose all", "all"),
+        ("me", "/v full", "all"),
+        ("me", "steps:A|B", "A"),
+        ("me", "/verbose off", "final"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        send_dm(&tx, k, who, &i.to_string(), text).await;
+        wait_until(|| ch.texts().len() > i).await;
+        let reply = &ch.texts()[i];
+        assert!(reply.contains(expected), "{text}: {reply}");
+        if i == 4 {
+            assert_eq!(reply, "B");
+        }
+    }
+    assert_eq!(worker.started_texts(), ["steps:A|B"; 3]);
+    finish_router(stop, handle).await;
+    let (tx, stop, handle) = start();
+    send_dm(&tx, k, "me", "again", "/v").await;
+    wait_until(|| ch.texts().len() > 12).await;
+    assert!(ch.texts().last().unwrap().contains("all"));
+    finish_router(stop, handle).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn attachment_wait_burst_renews_deadline_and_immediately_uses_caption() {
+    let k = ChannelKind::Weixin;
+    let ch = FakeChannel::new(k, 2000);
+    let worker = FakeWorker::new(false);
+    let (tx, stop, handle) = spawn_default(&worker, &ch);
+    for i in 0..4 {
+        if i > 0 {
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        tx.send(pending_file(k, "me", &format!("f{i}")))
+            .await
+            .unwrap();
+        send_dm(&tx, k, "other", &format!("m{i}"), "/whoami").await;
+        advance_until(0, || ch.texts_for_chat("other").len() > i).await;
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    send_dm(&tx, k, "me", "text", "caption").await;
+    advance_until(0, || ch.any_text_containing("caption")).await;
+    assert_eq!(
+        worker.started_texts(),
+        [format!(
+            "{}caption",
+            "[Attachment could not be saved]\n".repeat(4)
+        )]
+    );
+    finish_router(stop, handle).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn attachment_wait_stop_only_cancels_own_idle_batch_and_clear_is_independent() {
+    let k = ChannelKind::Qqbot;
+    let ch = FakeChannel::new(k, 4000);
+    let worker = FakeWorker::new(false);
+    let (tx, stop, handle) = spawn_default(&worker, &ch);
+    send_dm(&tx, k, "me", "0", "block").await;
+    advance_until(0, || worker.started_texts() == ["block"]).await;
+    tx.send(pending_file(k, "me", "1")).await.unwrap();
+    tx.send(pending_file(k, "me", "2")).await.unwrap();
+    send_dm(&tx, k, "me", "3", "/stop").await;
+    advance_until(0, || ch.any_text_containing("cancelled current turn")).await;
+    tx.send(inbound(k, ChatType::Dm, "me", "other", "4", "/stop"))
+        .await
+        .unwrap();
+    advance_until(0, || ch.any_text_containing("nothing to cancel")).await;
+    send_dm(&tx, k, "me", "5", "/queue").await;
+    advance_until(0, || ch.any_text_containing("排队 2 条")).await;
+    tokio::time::advance(Duration::from_millis(4999)).await;
+    send_dm(&tx, k, "me", "6", "/stop").await;
+    advance_until(0, || ch.texts_for_chat("me").len() >= 4).await;
+    assert!(ch.any_text_containing("已取消 2 条"), "{:?}", ch.texts());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tx.send(pending_file(k, "me", "7")).await.unwrap();
+    send_dm(&tx, k, "me", "8", "/q clear").await;
+    advance_until(0, || ch.any_text_containing("已清理 1 条")).await;
+    send_dm(&tx, k, "me", "9", "next").await;
+    advance_until(0, || ch.any_text_containing("echo:next")).await;
+    assert_eq!(worker.started_texts(), ["block", "next"]);
+    finish_router(stop, handle).await;
 }

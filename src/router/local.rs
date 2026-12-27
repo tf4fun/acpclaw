@@ -108,6 +108,30 @@ impl FullReplies {
 }
 
 impl RouterShared {
+    pub(super) fn verbose(&self, agent: &str, chat: &ChatKey, arg: &str) -> &'static str {
+        let mut modes = self.reply_modes.lock().unwrap();
+        let default = self
+            .config
+            .agent(agent)
+            .map(|a| a.reply_mode)
+            .unwrap_or_default();
+        let mode = match arg {
+            "" => modes.get(chat).copied().unwrap_or(default),
+            "on" | "all" | "new" | "full" => ReplyMode::All,
+            "off" => ReplyMode::Final,
+            _ => return "用法：/verbose 查看，/verbose on 开启，/verbose off 关闭。",
+        };
+        if mode == default {
+            modes.remove(chat);
+        } else {
+            modes.insert(chat.clone(), mode);
+        }
+        match mode {
+            ReplyMode::All => "本聊天显示全部过程输出（all）。",
+            ReplyMode::Final => "本聊天只显示最后的回答（final）。",
+        }
+    }
+
     pub(super) fn replies(&self, kind: ChannelKind) -> &Replies {
         match kind {
             ChannelKind::Qqbot => &self.qq_replies,
@@ -122,14 +146,29 @@ impl RouterShared {
         stop: &CancellationToken,
         text: impl Into<String>,
     ) {
-        let chat = message.chat.clone();
+        self.reply_when(
+            tasks,
+            stop,
+            message.chat.clone(),
+            reply_base_for(message),
+            std::future::ready(text.into()),
+        );
+    }
+
+    // Read state such as /full only after earlier replies have finished.
+    pub(super) fn reply_when(
+        &self,
+        tasks: &mut JoinSet<()>,
+        stop: &CancellationToken,
+        chat: ChatKey,
+        base: ReplyContext,
+        text: impl Future<Output = String> + Send + 'static,
+    ) {
         let channel = self.channels[&chat.channel].clone();
-        let base = reply_base_for(message);
-        let text = text.into();
         let shutdown = stop.clone();
-        self.replies(message.chat.channel)
-            .spawn(&message.chat, tasks, stop, async move {
-                deliver_text(&channel, &chat, &base, &text, &shutdown).await
+        self.replies(chat.channel)
+            .spawn(&chat.clone(), tasks, stop, async move {
+                deliver_text(&channel, &chat, &base, &text.await, &shutdown).await
             });
     }
 }

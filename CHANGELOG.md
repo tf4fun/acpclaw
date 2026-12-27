@@ -1,4 +1,29 @@
-# 0.5.1 (unreleased)
+# 0.6.0 (unreleased)
+
+- **`/clear` no longer removes anything.** Use `/queue clear` to remove
+  your pending DM jobs and `/new` to start a new session.
+- Added command aliases, per-chat `/verbose`, `/model reset`,
+  `/queue rm N` and one-time OpenClaw approval syntax.
+  `/model default` selects the agent's `default` ID if advertised,
+  otherwise it resets the override.
+- Attachment-only messages wait up to five seconds for a caption.
+  Each new attachment restarts the timer, up to three intervals total.
+  Use `/stop` to cancel the waiting batch or set `attachment_wait_secs = 0`
+  to skip the wait. Adjacent messages
+  from one sender waiting behind a turn can share a prompt.
+- Experimental `[channels.weixin] tool_progress = true` sends tool categories
+  in DMs. It defaults to off. Remove this key and `attachment_wait_secs`
+  before downgrading to 0.5.x.
+- Use `/resume` (alias `/sessions`) to list previous sessions in a private,
+  non-shared chat and `/resume 1` to return to the latest. Requires ACP
+  `session/load`. First prompts stopped after dispatch count as used,
+  including during a graceful shutdown.
+  Previews use the reminder time zone and prefer the sender's own text.
+  Older session files still load. Back up `sessions.json`
+  with the daemon stopped before downgrading. 0.5.x reads the current
+  session but discards the previous IDs, previews and initial model on rewrite.
+
+# 0.5.1 (2026-12-27)
 
 - By default chats get the last step with text after a tool call. A hint
   appears when an omitted step has more text than the final answer.
