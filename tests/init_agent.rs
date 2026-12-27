@@ -38,3 +38,23 @@ fn bootstrap_without_config_preserves_notes_and_prints_valid_toml() {
         }
     }
 }
+
+#[test]
+fn bootstrap_warns_about_unusable_history_and_preserves_the_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("conversations");
+    fs::write(&path, "preserve").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_acpclaw"))
+        .current_dir(temp.path())
+        .args(["init-agent", "me", "--dir", "."])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        err.contains("warning") && err.contains("conversations"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "preserve");
+    assert!(temp.path().join("memory/index.md").is_file());
+}

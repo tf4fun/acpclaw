@@ -35,6 +35,8 @@ enum Command {
     Check,
     /// Obtain and save Weixin credentials by QR login.
     WeixinLogin,
+    /// Forward MCP stdio requests from a configured ACP agent.
+    Mcp,
 }
 
 fn init_agent(name: String, dir: Option<PathBuf>) -> Result<()> {
@@ -73,8 +75,73 @@ fn init_tracing(log_level: &str) {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-async fn run_daemon(config: Config) -> Result<()> {
-    config.validate()?;
+fn validate_config(config: &mut Config, running: bool) -> Result<bool> {
+    let login = if running {
+        config.prepare_for_run()?
+    } else {
+        Some(config.prepare()?)
+    };
+    let scanner = login == Some(true);
+    let start_weixin = config.channels.weixin.enabled && login.is_some();
+    for agent in &config.agents {
+        use acpclaw::config::PermissionMode;
+        let mode = match agent.permission_mode {
+            PermissionMode::AutoApprove => continue,
+            PermissionMode::Ask => "ask",
+            PermissionMode::DenyAll => "deny_all",
+        };
+        if agent.save_memory_on_new {
+            eprintln!(
+                "warning: agent {} uses save_memory_on_new with permission_mode = {mode}. The unattended /new save cannot obtain approval and writes requiring permission will be denied.",
+                agent.name
+            );
+        }
+    }
+    // Keep access policy visible for both commands, even with logging disabled.
+    let weixin = &config.channels.weixin;
+    let qqbot = &config.channels.qqbot;
+    for (name, enabled, allow_from) in [
+        ("weixin", start_weixin, &weixin.allow_from),
+        ("qqbot", qqbot.enabled, &qqbot.allow_from),
+    ] {
+        if !enabled {
+            continue;
+        }
+        match allow_from.as_deref() {
+            Some([]) => eprintln!("{name} access policy: deny everyone"),
+            Some([id]) if name == "weixin" && scanner => {
+                eprintln!(
+                    "weixin access policy: scanner only ({})",
+                    weixin::masked_id(id)
+                );
+            }
+            Some(ids) if !ids.iter().any(|id| id == "*") => {
+                eprintln!("{name} access policy: {} trusted sender(s)", ids.len());
+            }
+            _ => {
+                let setting = if allow_from.is_none() {
+                    "is unset"
+                } else {
+                    "uses wildcard *"
+                };
+                let hint = if name == "weixin" && allow_from.is_none() {
+                    " Scanner unknown. For QR login, run weixin-login again without an explicit token."
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "warning: channels.{name}.allow_from {setting}, allowing everyone to send messages. \
+                     Agents using permission_mode = \"auto_approve\" (the default) grant ACP permission \
+                     requests without confirmation. Set allow_from to trusted sender IDs.{hint}"
+                );
+            }
+        }
+    }
+    Ok(start_weixin)
+}
+
+async fn run_daemon(mut config: Config) -> Result<()> {
+    let start_weixin = validate_config(&mut config, true)?;
     if !config.channels.weixin.enabled && !config.channels.qqbot.enabled {
         bail!(
             "at least one channel must be enabled to run (channels.weixin.enabled or channels.qqbot.enabled)"
@@ -82,10 +149,11 @@ async fn run_daemon(config: Config) -> Result<()> {
     }
     init_tracing(&config.log_level);
 
-    let store = state::open(&config.state_dir).await?;
+    let _lock = state::lock_daemon(&config.state_dir)?;
+    let store = state::open_for_daemon(&config.state_dir, start_weixin).await?;
 
     let mut channels: Vec<Arc<dyn Channel>> = Vec::new();
-    if config.channels.weixin.enabled {
+    if start_weixin {
         channels.push(weixin::build(
             config.channels.weixin.clone(),
             Arc::clone(&store),
@@ -98,7 +166,6 @@ async fn run_daemon(config: Config) -> Result<()> {
     let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(128);
     let shutdown = CancellationToken::new();
 
-    #[cfg(unix)]
     let signal = {
         use tokio::signal::unix::{SignalKind, signal};
         let mut terminate = signal(SignalKind::terminate())?;
@@ -110,9 +177,7 @@ async fn run_daemon(config: Config) -> Result<()> {
             }
         }
     };
-    #[cfg(not(unix))]
-    let signal = tokio::signal::ctrl_c();
-    let pool = acpclaw::acp::start_with_channels(&config.agents, &config.channels, store).await?;
+    let pool = acpclaw::acp::start_daemon(&config, store, std::env::current_exe()?).await?;
     let router = match router::build(Arc::new(config), Arc::clone(&pool), channels.clone()) {
         Ok(router) => router,
         Err(error) => {
@@ -188,14 +253,10 @@ async fn run_daemon(config: Config) -> Result<()> {
         match tokio::time::timeout(std::time::Duration::from_secs(10), &mut router_handle).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(error))) => {
-                if failure.is_none() {
-                    failure = Some(error);
-                }
+                failure.get_or_insert(error);
             }
             Ok(Err(error)) => {
-                if failure.is_none() {
-                    failure = Some(anyhow::anyhow!("router task failed: {error}"));
-                }
+                failure.get_or_insert_with(|| anyhow::anyhow!("router task failed: {error}"));
             }
             Err(_) => {
                 tracing::warn!("router did not stop within 10s; aborting");
@@ -209,14 +270,10 @@ async fn run_daemon(config: Config) -> Result<()> {
         match joined {
             Ok((_kind, Ok(()))) => {}
             Ok((_kind, Err(error))) => {
-                if failure.is_none() {
-                    failure = Some(error);
-                }
+                failure.get_or_insert(error);
             }
             Err(error) if !error.is_cancelled() => {
-                if failure.is_none() {
-                    failure = Some(anyhow::anyhow!("channel task failed: {error}"));
-                }
+                failure.get_or_insert_with(|| anyhow::anyhow!("channel task failed: {error}"));
             }
             Err(_) => {}
         }
@@ -224,9 +281,7 @@ async fn run_daemon(config: Config) -> Result<()> {
 
     if let Err(error) = pool.shutdown().await {
         tracing::error!(error = %error, "worker pool shutdown failed");
-        if failure.is_none() {
-            failure = Some(error);
-        }
+        failure.get_or_insert(error);
     }
 
     match failure {
@@ -238,14 +293,23 @@ async fn run_daemon(config: Config) -> Result<()> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    // A relay uses just one blocking thread, independent of Tokio and config.
+    if matches!(cli.command, Command::Mcp) {
+        return acpclaw::mcp::forward();
+    }
+    run_cli(cli)
+}
+
+#[tokio::main]
+async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Mcp => unreachable!(),
         Command::InitAgent { name, dir } => init_agent(name, dir),
         Command::Check => {
-            let config = Config::load(&cli.config)?;
-            config.validate()?;
+            let mut config = Config::load(&cli.config)?;
+            validate_config(&mut config, false)?;
             println!("configuration OK ({} agent(s))", config.agents.len());
             Ok(())
         }
@@ -258,8 +322,55 @@ async fn main() -> Result<()> {
             // Weixin channel is still disabled.
             init_tracing(&config.log_level);
             config.channels.weixin.validate_base_url()?;
-            let store = state::open(&config.state_dir).await?;
+            let store = state::open_for_login(&config.state_dir).await?;
             weixin::login(&config.channels.weixin, store).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_saved_login_isolated_to_weixin_without_relaxing_other_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weixin-credentials.json");
+        for bad in [b"".as_slice(), b"{damaged", b"\xffbad"] {
+            std::fs::write(&path, bad).unwrap();
+            let mut config: Config = toml::from_str(
+                r#"
+            [[agents]]
+            name="example"
+            home_dir="."
+            command=["true"]
+            [channels.weixin]
+            enabled=true
+            [channels.qqbot]
+            enabled=true
+            app_id="example"
+            client_secret="example"
+            allow_from=["owner"]
+            "#,
+            )
+            .unwrap();
+            config.state_dir = dir.path().into();
+            assert!(
+                config.validate().is_err(),
+                "check must still reject the invalid login"
+            );
+            assert!(
+                !validate_config(&mut config, true).unwrap(),
+                "healthy channel must be allowed to run alone"
+            );
+            assert!(config.channels.weixin.enabled && config.channels.weixin.token.is_none());
+            assert_eq!(
+                config.channels.qqbot.allow_from.as_ref().unwrap(),
+                &["owner"]
+            );
+            config.channels.qqbot.enabled = false;
+            assert!(validate_config(&mut config, true).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
         }
     }
 }

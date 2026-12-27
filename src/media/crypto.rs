@@ -101,12 +101,12 @@ pub fn encrypt(mut data: Vec<u8>, key: Block) -> Vec<u8> {
     let keys = expand(key);
     for block in data.as_chunks_mut::<16>().0 {
         add_key(block, &keys[0]);
-        for round in 1..=10 {
+        for (round, round_key) in keys.iter().enumerate().skip(1) {
             sub_shift(block, false);
             if round != 10 {
                 mix(block, false);
             }
-            add_key(block, &keys[round]);
+            add_key(block, round_key);
         }
     }
     data
@@ -185,5 +185,5 @@ pub fn md5(data: &[u8]) -> String {
             *word = word.wrapping_add(x);
         }
     }
-    hex(&state.map(u32::to_le_bytes).as_flattened())
+    hex(state.map(u32::to_le_bytes).as_flattened())
 }

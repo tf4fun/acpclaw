@@ -27,7 +27,13 @@ fn render_plain(input: &str, qq: bool) -> String {
         }
         if ticks >= 3 {
             pairs = false;
-            fence = ticks;
+            let body = &trimmed[ticks..];
+            if let Some(code) = body.strip_suffix(&trimmed[..ticks]) {
+                out.push_str(code);
+                out.push_str(&raw[line.len()..]);
+            } else {
+                fence = ticks;
+            }
             continue;
         }
 
@@ -150,6 +156,7 @@ fn link(input: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn inline(mut text: &str, out: &mut String) {
+    let source = text;
     while !text.is_empty() {
         if let Some((code, rest)) = text.strip_prefix('`').and_then(|s| s.split_once('`')) {
             out.push_str(code);
@@ -167,7 +174,18 @@ fn inline(mut text: &str, out: &mut String) {
         } else if let Some((body, rest)) =
             ["***", "**", "__", "~~", "*"].iter().find_map(|marker| {
                 let after = text.strip_prefix(marker)?;
+                let previous = source[..source.len() - text.len()].chars().next_back();
+                if (*marker == "__" && previous.is_some_and(char::is_alphanumeric))
+                    || (marker.starts_with('*') && previous == Some('/'))
+                {
+                    return None;
+                }
                 let (body, rest) = after.split_once(marker)?;
+                if (*marker == "__" && rest.starts_with(char::is_alphanumeric))
+                    || (marker.starts_with('*') && body.ends_with('/'))
+                {
+                    return None;
+                }
                 (!body.is_empty() && body.trim() == body).then_some((body, rest))
             })
         {
@@ -184,6 +202,39 @@ fn inline(mut text: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn randomized_markdown_is_bounded_and_fenced_text_stays_literal() {
+        let mut cases = crate::test_inputs::Cases(0x0f1a_cabb);
+        for _ in 0..1500 {
+            let s = cases.text(&[
+                "***",
+                "__",
+                "~~",
+                "\x60",
+                "\x60\x60\x60",
+                "||",
+                "|---|",
+                "[",
+                "](",
+                ")",
+                "https://",
+                "file.rs",
+                "src/*.rs",
+                "* ",
+                "# ",
+            ]);
+            for render in [markdown_to_plain, markdown_to_qq_plain] {
+                let result = render(&s);
+                assert!(result.len() <= s.len() * 8, "{s:?}");
+                let body = format!("sample {s}\n").replace("\n", "\n> ");
+                assert_eq!(
+                    render(&format!("\x60\x60\x60\n{body}\n\x60\x60\x60")),
+                    format!("{body}\n")
+                );
+            }
+        }
+    }
 
     #[test]
     fn headings_and_inline_markup() {
@@ -244,6 +295,17 @@ mod tests {
             markdown_to_qq_plain("|URL|File|\n|---|---|\n|https://example.io/a.md|a.md|"),
             "• https://example.io/a.md：a.\u{200b}md"
         );
+    }
+
+    #[test]
+    fn one_line_fences_identifiers_and_globs_are_preserved() {
+        assert_eq!(
+            markdown_to_plain("usage:\n\x60\x60\x60ls -la\x60\x60\x60\n**after** \x60x\x60"),
+            "usage:\nls -la\nafter x"
+        );
+        for literal in ["snake__case__name", "src/*.rs,tests/*.rs"] {
+            assert_eq!(markdown_to_plain(literal), literal);
+        }
     }
 
     #[test]

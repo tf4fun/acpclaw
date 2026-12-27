@@ -9,6 +9,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::Channel;
+use super::{Channel, value_to_string};
 use crate::config::{WeixinConfig, WeixinMarkdownMode};
 use crate::media::{self, MediaKind};
 use crate::state::{StateStore, WeixinCredentials, WeixinSync};
@@ -93,14 +94,6 @@ fn base_info() -> Value {
     json!({ "channel_version": CHANNEL_VERSION })
 }
 
-fn value_to_string(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    }
-}
-
 /// A wrapper error in `ret` can accompany a more specific `errcode`.
 fn code_and_message(body: &Value) -> (Option<i64>, String) {
     let ret = body.get("ret").and_then(Value::as_i64);
@@ -131,29 +124,84 @@ fn is_stale_session(code: Option<i64>, message: &str) -> bool {
     }
 }
 
-fn is_rate_limit(code: Option<i64>, message: &str) -> bool {
-    code == Some(-2) && !is_stale_session(code, message)
+// iLink sends uint64 values both as JSON integers and as strings. Never
+// round-trip identifiers through a float.
+fn message_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().into()),
+        Value::Number(n) => n.as_u64().map(|id| id.to_string()),
+        _ => None,
+    }
 }
 
-/// Concatenate the text of every `type == 1` item in `item_list`.
+fn transcript(item: &Value) -> Option<&str> {
+    (item["type"].as_i64() == Some(3)).then_some(())?;
+    let text = item["voice_item"]["text"].as_str()?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
 fn extract_text(message: &Value) -> String {
-    let Some(items) = message.get("item_list").and_then(Value::as_array) else {
-        return String::new();
-    };
     let mut text = String::new();
-    for item in items {
-        if item.get("type").and_then(Value::as_i64) != Some(1) {
-            continue;
-        }
-        if let Some(part) = item
-            .get("text_item")
-            .and_then(|text_item| text_item.get("text"))
-            .and_then(value_to_string)
+    let mut voice = false;
+    for item in message["item_list"].as_array().into_iter().flatten() {
+        if let Some(words) = transcript(item) {
+            voice = true;
+            text.push_str(words);
+        } else if item["type"].as_i64() == Some(1)
+            && let Some(part) = value_to_string(&item["text_item"]["text"])
         {
             text.push_str(&part);
         }
     }
-    text
+    // Always prefix the entire body, including mixed text/voice items, so
+    // transcriptions can never complete a partially typed slash command.
+    if voice {
+        format!("[语音转文字] {text}")
+    } else {
+        text
+    }
+}
+
+fn item_summary(item: &Value, filename: Option<&str>) -> Option<String> {
+    use super::quotes::summary;
+    if let Some(words) = transcript(item) {
+        return Some(summary("", &format!("[语音转文字] {words}")));
+    }
+    let (kind, field, default) = match item["type"].as_i64()? {
+        1 => {
+            return item["text_item"]["text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| summary("", s));
+        }
+        2 => ("图片", "image_item", "image.jpg"),
+        3 => ("语音", "voice_item", "voice.silk"),
+        4 => ("文件", "file_item", "attachment"),
+        5 => ("视频", "video_item", "video.mp4"),
+        _ => return None,
+    };
+    let name = filename
+        .or_else(|| item[field]["file_name"].as_str())
+        .unwrap_or(default);
+    Some(summary(kind, name))
+}
+
+fn quotation(message: &Value, chat: &ChatKey, cache: &super::quotes::Quotes) -> Option<String> {
+    let reference = message["item_list"]
+        .as_array()?
+        .iter()
+        .find_map(|item| item.get("ref_msg").filter(|v| v.is_object()))?;
+    let item = &reference["message_item"];
+    let id = message_id(&reference["svr_id"]).or_else(|| message_id(&item["msg_id"]));
+    item_summary(item, None)
+        .or_else(|| id.as_ref().and_then(|k| cache.get(chat, k)))
+        .or_else(|| {
+            reference["title"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| super::quotes::summary("", s))
+        })
+        .or_else(|| Some(super::quotes::MISS.into()))
 }
 
 fn message_type(message: &Value) -> Option<i64> {
@@ -166,6 +214,19 @@ fn message_type(message: &Value) -> Option<i64> {
 // ---------------------------------------------------------------------------
 // QR login
 // ---------------------------------------------------------------------------
+
+/// Display only the ends of long IDs in access-policy messages.
+pub fn masked_id(id: &str) -> String {
+    let clean: Vec<_> = id.chars().filter(|c| !c.is_control()).collect();
+    if clean.len() <= 6 {
+        return "…".into();
+    }
+    format!(
+        "{}…{}",
+        clean[..3].iter().collect::<String>(),
+        clean[clean.len() - 3..].iter().collect::<String>()
+    )
+}
 
 /// Run the QR login flow: fetch a QR ticket, print its URL for scanning,
 /// poll until confirmation (or expiry), then persist the credentials.
@@ -286,6 +347,7 @@ pub async fn login(config: &WeixinConfig, state: Arc<dyn StateStore>) -> Result<
                 if let Some(url) = &confirmed_base_url {
                     crate::config::validate_http_url(url, "weixin login: baseurl")?;
                 }
+                let scanner = !ilink_user_id.trim().is_empty();
                 state
                     .save_credentials(WeixinCredentials {
                         bot_token,
@@ -294,7 +356,19 @@ pub async fn login(config: &WeixinConfig, state: Arc<dyn StateStore>) -> Result<
                         base_url: Some(confirmed_base_url.unwrap_or(base_url)),
                     })
                     .await?;
-                println!("Weixin login confirmed for account {account_id}; credentials saved.");
+                println!(
+                    "Weixin login confirmed for account {}. Credentials saved.",
+                    masked_id(&account_id)
+                );
+                if scanner {
+                    println!(
+                        "With this saved login, only the scanner has access by default on next startup. To add others, list the scanner and trusted sender IDs in channels.weixin.allow_from."
+                    );
+                } else {
+                    println!(
+                        "Scanner unknown. Set channels.weixin.allow_from or run weixin-login again before starting the daemon."
+                    );
+                }
                 return Ok(());
             }
             Some("expired") => {
@@ -340,8 +414,13 @@ fn parse_aes_key(item: &Value) -> Result<Option<[u8; 16]>> {
 }
 
 struct WeixinChannel {
+    allow_from: Option<Vec<String>>,
+    quotes: super::quotes::Quotes,
+    paused: AtomicBool,
+    retrying: AtomicBool,
+    sync_dirty: AtomicBool,
     markdown_mode: WeixinMarkdownMode,
-    tickets: Mutex<std::collections::HashMap<String, String>>,
+    tickets: Mutex<std::collections::VecDeque<(String, String)>>,
     client: reqwest::Client,
     base_url: String,
     cdn_base_url: String,
@@ -352,6 +431,13 @@ struct WeixinChannel {
 }
 
 impl WeixinChannel {
+    async fn poll_backoff(&self, shutdown: &CancellationToken) {
+        self.retrying.store(true, Ordering::Relaxed);
+        shutdown
+            .run_until_cancelled(tokio::time::sleep(POLL_ERROR_BACKOFF))
+            .await;
+    }
+
     fn cdn_url(
         &self,
         full: &Value,
@@ -376,6 +462,9 @@ impl WeixinChannel {
     }
 
     fn attachment(&self, entry: &Value) -> Result<Option<InboundAttachment>> {
+        if transcript(entry).is_some() {
+            return Ok(None);
+        }
         let (field, name, mime) = match entry["type"].as_i64() {
             Some(2) => ("image_item", "image.jpg", "image/jpeg"),
             Some(3) => ("voice_item", "voice.silk", "audio/silk"),
@@ -491,7 +580,13 @@ impl WeixinChannel {
         context: Option<&ReplyContext>,
         active: bool,
     ) -> Result<()> {
-        let cached = self.tickets.lock().await.get(peer).cloned();
+        let cached = self
+            .tickets
+            .lock()
+            .await
+            .iter()
+            .find(|(id, _)| id == peer)
+            .map(|(_, ticket)| ticket.clone());
         let ticket = match cached {
             Some(ticket) => ticket,
             None if !active => return Ok(()),
@@ -515,10 +610,14 @@ impl WeixinChannel {
                     .filter(|t| !t.is_empty())
                     .context("missing typing_ticket")?
                     .to_owned();
-                self.tickets
-                    .lock()
-                    .await
-                    .insert(peer.into(), ticket.clone());
+                if peer.len() <= 1024 && ticket.len() <= 4096 {
+                    let mut tickets = self.tickets.lock().await;
+                    tickets.retain(|(id, _)| id != peer);
+                    if tickets.len() >= 128 {
+                        tickets.pop_front();
+                    }
+                    tickets.push_back((peer.into(), ticket.clone()));
+                }
                 ticket
             }
         };
@@ -541,6 +640,7 @@ impl WeixinChannel {
                 .save_sync(self.account_id.clone(), sync.clone())
                 .await
             {
+                self.sync_dirty.store(true, Ordering::Relaxed);
                 tracing::warn!(%error, "failed to persist weixin token cleanup");
             }
         }
@@ -592,7 +692,13 @@ impl WeixinChannel {
         Ok(parsed)
     }
 
-    async fn send_inner(&self, peer_id: String, context: ReplyContext, item: Value) -> Result<()> {
+    async fn send_inner(
+        &self,
+        peer_id: String,
+        context: ReplyContext,
+        item: Value,
+        filename: Option<&str>,
+    ) -> Result<()> {
         let mut context_token = self
             .sync
             .lock()
@@ -616,7 +722,25 @@ impl WeixinChannel {
                 .await?;
             let (code, server_message) = code_and_message(&body);
             match code {
-                Some(0) if body["ret"] == 0 && body.get("errcode").is_none_or(|c| c == 0) => {
+                None | Some(0)
+                    if ["ret", "errcode"]
+                        .iter()
+                        .all(|k| body.get(*k).is_none_or(|v| v == 0)) =>
+                {
+                    if let (Some(id), Some(summary)) = (
+                        message_id(&body["message_id"]),
+                        item_summary(&item, filename),
+                    ) {
+                        self.quotes.remember(
+                            &ChatKey {
+                                channel: ChannelKind::Weixin,
+                                chat_type: ChatType::Dm,
+                                chat_id: peer_id,
+                            },
+                            &id,
+                            summary,
+                        );
+                    }
                     return Ok(());
                 }
                 None | Some(0) => bail!("weixin sendmessage invalid result code"),
@@ -641,7 +765,7 @@ impl WeixinChannel {
                         code.unwrap_or_default()
                     );
                 }
-                Some(_) if is_rate_limit(code, &server_message) => {
+                Some(-2) => {
                     if rate_limit_retries < RATE_LIMIT_MAX_RETRIES {
                         rate_limit_retries += 1;
                         let delay = RATE_LIMIT_BASE_DELAY
@@ -649,10 +773,7 @@ impl WeixinChannel {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    bail!(
-                        "weixin sendmessage rate limited (code {})",
-                        code.unwrap_or_default()
-                    );
+                    bail!("weixin sendmessage rate limited (code -2)");
                 }
                 Some(code) => {
                     bail!("weixin sendmessage failed with code {code}");
@@ -671,11 +792,28 @@ impl Channel for WeixinChannel {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if let Err(error) = self.typing_inner(&chat.chat_id, context, active).await {
-                self.tickets.lock().await.remove(&chat.chat_id);
+                self.tickets
+                    .lock()
+                    .await
+                    .retain(|(id, _)| *id != chat.chat_id);
                 tracing::debug!(%error,"weixin typing failed");
             }
         })
     }
+    fn status(&self) -> &'static str {
+        if self.paused.load(Ordering::Relaxed) {
+            "paused (login expired, run weixin-login)"
+        } else if self.retrying.load(Ordering::Relaxed) {
+            "retrying (long poll)"
+        } else if self.state.sync_read_only() {
+            "running (weixin-sync.json unreadable, repair and restart)"
+        } else if self.sync_dirty.load(Ordering::Relaxed) {
+            "running (weixin-sync.json not saved, retrying)"
+        } else {
+            "running"
+        }
+    }
+
     fn kind(&self) -> ChannelKind {
         ChannelKind::Weixin
     }
@@ -718,26 +856,11 @@ impl Channel for WeixinChannel {
                     }
                     Err(error) => {
                         tracing::warn!(error = %error, "weixin long-poll request failed; backing off");
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.cancelled() => return Ok(()),
-                            _ = tokio::time::sleep(POLL_ERROR_BACKOFF) => {}
-                        }
+                        self.poll_backoff(&shutdown).await;
                         continue;
                     }
                 };
-                if !response.status().is_success() {
-                    tracing::warn!(
-                        status = %response.status(),
-                        "weixin long-poll returned a non-success status; backing off"
-                    );
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(POLL_ERROR_BACKOFF) => {}
-                    }
-                    continue;
-                }
+                let status = response.status();
                 let body: Value = match tokio::select! {
                     _ = shutdown.cancelled() => return Ok(()),
                     result = response.json() => result,
@@ -746,28 +869,33 @@ impl Channel for WeixinChannel {
                     Err(error) if error.is_timeout() => continue,
                     Err(error) => {
                         tracing::warn!(error = %error, "weixin long-poll response was not JSON; backing off");
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.cancelled() => return Ok(()),
-                            _ = tokio::time::sleep(POLL_ERROR_BACKOFF) => {}
-                        }
+                        self.poll_backoff(&shutdown).await;
                         continue;
                     }
                 };
                 let (code, _) = code_and_message(&body);
-                if let Some(code) = code.filter(|code| *code != 0) {
-                    tracing::warn!(
-                        code,
-                        "weixin long-poll rejected the request; keeping the previous cursor"
+                if code == Some(-14) {
+                    self.paused.store(true, Ordering::Relaxed);
+                    tracing::error!(
+                        "Weixin login expired (-14). Polling paused for one hour. Stop the daemon and run acpclaw weixin-login"
                     );
                     tokio::select! {
-                        biased;
                         _ = shutdown.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(POLL_ERROR_BACKOFF) => {}
+                        _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
                     }
+                    self.paused.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                if !status.is_success() || code.is_some_and(|c| c != 0) {
+                    tracing::warn!(
+                        %status,?code,
+                        "weixin long-poll rejected the request; keeping the previous cursor"
+                    );
+                    self.poll_backoff(&shutdown).await;
                     continue;
                 }
 
+                self.retrying.store(false, Ordering::Relaxed);
                 let new_sync_buf = body
                     .get("get_updates_buf")
                     .and_then(value_to_string)
@@ -775,17 +903,14 @@ impl Channel for WeixinChannel {
                 let cursor_changed = new_sync_buf != sync_buf;
                 let mut tokens_changed = false;
 
-                let messages: Vec<Value> = body
-                    .get("msgs")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for raw in &messages {
+                for raw in body["msgs"].as_array().into_iter().flatten() {
                     let from_user_id = raw
                         .get("from_user_id")
                         .and_then(value_to_string)
                         .unwrap_or_default();
-                    if from_user_id.trim().is_empty() {
+                    if from_user_id.trim().is_empty()
+                        || !crate::config::admits(self.allow_from.as_deref(), &from_user_id)
+                    {
                         continue;
                     }
                     if message_type(raw) == Some(2) {
@@ -810,23 +935,39 @@ impl Channel for WeixinChannel {
                         match self.attachment(entry) {
                             Ok(Some(attachment)) => attachments.push(attachment),
                             Ok(None) => (),
-                            Err(_) => tracing::warn!("invalid weixin attachment"),
+                            Err(_) => {
+                                tracing::warn!("invalid weixin attachment");
+                                attachments.push(InboundAttachment::unavailable(&self.client));
+                            }
                         }
                     }
-                    if text.is_empty() && attachments.is_empty() {
+                    let chat = ChatKey {
+                        channel: ChannelKind::Weixin,
+                        chat_type: ChatType::Dm,
+                        chat_id: from_user_id.clone(),
+                    };
+                    let quote = quotation(raw, &chat, &self.quotes);
+                    if text.is_empty() && attachments.is_empty() && quote.is_none() {
                         continue;
                     }
-                    let msg_id = raw
-                        .get("message_id")
-                        .and_then(value_to_string)
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    let items = raw["item_list"].as_array().into_iter().flatten();
+                    let msg_id = message_id(&raw["message_id"])
+                        .or_else(|| items.clone().find_map(|i| message_id(&i["msg_id"])));
+                    if let Some(id) = msg_id.as_ref() {
+                        let summary = if !text.trim().is_empty() {
+                            Some(super::quotes::summary("", &text))
+                        } else {
+                            items.into_iter().find_map(|i| item_summary(i, None))
+                        };
+                        if let Some(summary) = summary {
+                            self.quotes.remember(&chat, id, summary);
+                        }
+                    }
+                    let msg_id = msg_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                     let inbound_message = InboundMessage {
+                        quote,
                         attachments,
-                        chat: ChatKey {
-                            channel: ChannelKind::Weixin,
-                            chat_type: ChatType::Dm,
-                            chat_id: from_user_id.clone(),
-                        },
+                        chat,
                         peer_id: from_user_id,
                         msg_id,
                         text,
@@ -846,14 +987,21 @@ impl Channel for WeixinChannel {
                 }
 
                 sync_buf = new_sync_buf;
-                if cursor_changed || tokens_changed {
+                if !self.state.sync_read_only()
+                    && (cursor_changed || tokens_changed || self.sync_dirty.load(Ordering::Relaxed))
+                {
                     // Cursor and latest peer tokens are saved together,
                     // after the batch was handed off.
                     let mut sync = self.sync.lock().await;
                     sync.sync_buf.clone_from(&sync_buf);
-                    self.state
+                    let result = self
+                        .state
                         .save_sync(self.account_id.clone(), sync.clone())
-                        .await?;
+                        .await;
+                    let dirty = self.sync_dirty.swap(result.is_err(), Ordering::Relaxed);
+                    if !dirty && let Err(error) = result {
+                        tracing::warn!(%error, "Weixin cursor only in memory, retrying on next successful poll");
+                    }
                 }
             }
             Ok(())
@@ -870,6 +1018,7 @@ impl Channel for WeixinChannel {
                 message.chat.chat_id,
                 message.reply_context,
                 json!({"type":1,"text_item":{"text":message.text}}),
+                None,
             )
             .await
         })
@@ -883,7 +1032,13 @@ impl Channel for WeixinChannel {
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let item = self.upload(&chat.chat_id, &path).await?;
-            self.send_inner(chat.chat_id, context, item).await
+            self.send_inner(
+                chat.chat_id,
+                context,
+                item,
+                path.path.file_name().and_then(|n| n.to_str()),
+            )
+            .await
         })
     }
 }
@@ -895,38 +1050,35 @@ impl Channel for WeixinChannel {
 /// are used, together with their returned base URL when present.
 pub fn build(config: WeixinConfig, state: Arc<dyn StateStore>) -> Result<Arc<dyn Channel>> {
     config.validate_base_url()?;
-    let saved = state.credentials()?;
     let (token, account_id, base_url) = match config.resolved_token()? {
-        Some(token) => {
-            let account_id = config
+        Some(token) => (
+            token,
+            config
                 .account_id
-                .clone()
-                .context("channels.weixin.account_id: required with an explicit token")?;
-            (token, account_id, normalize_base_url(&config.base_url))
-        }
+                .context("channels.weixin.account_id: required with an explicit token")?,
+            config.base_url,
+        ),
         None => {
-            let saved = saved.context(
+            let saved = state.credentials()?.context(
                 "channels.weixin.token: no token or token_env configured and no saved login found (run `acpclaw weixin-login`)",
             )?;
-            if let Some(selector) = &config.account_id {
-                if selector != &saved.account_id {
-                    bail!(
-                        "channels.weixin.account_id: selector does not match the saved credentials account"
-                    );
-                }
+            if config
+                .account_id
+                .as_ref()
+                .is_some_and(|id| id != &saved.account_id)
+            {
+                bail!(
+                    "channels.weixin.account_id: selector does not match the saved credentials account"
+                );
             }
             let base_url = saved
                 .base_url
-                .clone()
                 .filter(|url| !url.trim().is_empty())
-                .unwrap_or_else(|| config.base_url.clone());
-            (
-                saved.bot_token.clone(),
-                saved.account_id.clone(),
-                normalize_base_url(&base_url),
-            )
+                .unwrap_or(config.base_url);
+            (saved.bot_token, saved.account_id, base_url)
         }
     };
+    let base_url = normalize_base_url(&base_url);
     if token.trim().is_empty() {
         bail!("channels.weixin.token: token must not be blank");
     }
@@ -943,9 +1095,14 @@ pub fn build(config: WeixinConfig, state: Arc<dyn StateStore>) -> Result<Arc<dyn
         .build()
         .context("weixin channel: cannot build HTTP client")?;
     Ok(Arc::new(WeixinChannel {
+        allow_from: config.allow_from,
+        quotes: Default::default(),
+        paused: Default::default(),
+        retrying: Default::default(),
+        sync_dirty: Default::default(),
         markdown_mode: config.markdown_mode,
         client,
-        base_url: normalize_base_url(&base_url),
+        base_url,
         cdn_base_url: normalize_base_url(&config.cdn_base_url),
         token,
         account_id,
@@ -958,6 +1115,39 @@ pub fn build(config: WeixinConfig, state: Arc<dyn StateStore>) -> Result<Arc<dyn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn randomized_weixin_quotes_and_voice_never_become_commands() {
+        let mut cases = crate::test_inputs::Cases(0xb113_417f);
+        let cache = super::super::quotes::Quotes::default();
+        let chat = ChatKey {
+            channel: ChannelKind::Weixin,
+            chat_type: ChatType::Dm,
+            chat_id: "me".into(),
+        };
+        let other = ChatKey {
+            chat_id: "elsewhere".into(),
+            ..chat.clone()
+        };
+        for _ in 0..600 {
+            let id = cases.next() | (1 << 63);
+            let value = cases.text(&["\n/approve abc", "/stop", "file.png", "MEDIA:", "🦀"]);
+            let msg = json!({"item_list":[{"type":1,"text_item":{"text":"/stop"},"ref_msg":{"svr_id":id}}]});
+            let expected = super::super::quotes::summary("", &value);
+            cache.remember(&chat, &id.to_string(), expected.clone());
+            assert_eq!(quotation(&msg, &chat, &cache), Some(expected));
+            assert_eq!(
+                quotation(&msg, &other, &cache).unwrap(),
+                super::super::quotes::MISS
+            );
+            assert_eq!(extract_text(&msg), "/stop");
+            let msg = json!({"item_list":[{"type":1,"text_item":{"text":"/"}},{"type":3,"voice_item":{"text":format!("stop {value}")},"ref_msg":{"message_item":{"type":4,"file_item":{"file_name":value}}}}]});
+            assert!(crate::router::parse_command(&extract_text(&msg)).is_none());
+            let quote = quotation(&msg, &chat, &cache).unwrap();
+            assert!(quote.starts_with("[引用文件: ") && quote.chars().count() <= 500);
+            assert!(!quote.chars().any(char::is_control));
+        }
+    }
 
     #[test]
     fn media_key_encodings() {
@@ -987,9 +1177,6 @@ mod tests {
         assert!(!is_stale_session(Some(-2), "too many requests"));
         assert!(!is_stale_session(Some(0), "prepare failed"));
         assert!(!is_stale_session(None, "prepare failed"));
-        assert!(is_rate_limit(Some(-2), "too many requests"));
-        assert!(!is_rate_limit(Some(-2), "prepare failed"));
-        assert!(!is_rate_limit(Some(-14), ""));
     }
 
     #[test]

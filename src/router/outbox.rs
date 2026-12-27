@@ -1,10 +1,11 @@
-use super::{Channel, InboundMessage, ReplyContext, deliver_text};
+use super::{Channel, InboundMessage, ReplyContext, deliver};
 use crate::types::{ChatKey, ChatType};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
@@ -181,10 +182,8 @@ pub(super) async fn handle(
     base: &ReplyContext,
     shutdown: &CancellationToken,
 ) -> bool {
-    if !message.attachments.is_empty() || message.text.split_whitespace().next() != Some("/last") {
-        return false;
-    }
     let chat = &message.chat;
+    let sequence = AtomicUsize::new(0);
     let response = if chat.chat_type != ChatType::Dm {
         "请在私聊中发送 /last。"
     } else if message.text.trim() != "/last" {
@@ -197,9 +196,10 @@ pub(super) async fn handle(
         };
         match lookup(dir, key).await {
             Ok(None) => "没有可补领的回复。",
-            Err(_) => "补领记录暂时不可用。",
+            Err(_) => "补领记录暂时不可用，请检查 outbox.json。",
             Ok(Some(entry)) => {
-                let mut text = String::from("补领：从头重发，部分内容可能重复。");
+                let at = crate::scheduler::display(entry.created, "UTC");
+                let mut text = format!("补领：保存于 {at}，从头重发，部分内容可能重复。");
                 if entry.media {
                     text.push_str("附件不会自动重发。");
                 }
@@ -207,17 +207,18 @@ pub(super) async fn handle(
                     text.push('\n');
                     text.push_str(&entry.text);
                 }
-                if deliver_text(channel, chat, base, &text, shutdown).await
-                    && clear(dir, entry).await.is_err()
-                {
-                    tracing::warn!("failed to clear recovered reply");
+                if !deliver(channel, chat, base, &text, vec![], &sequence, shutdown).await {
+                    return false;
                 }
-                return true;
+                if clear(dir, entry).await.is_ok() {
+                    return true;
+                }
+                tracing::warn!("failed to clear recovered reply");
+                "outbox.json 清理失败，这条可能会再次补领。"
             }
         }
     };
-    deliver_text(channel, chat, base, response, shutdown).await;
-    true
+    deliver(channel, chat, base, response, vec![], &sequence, shutdown).await
 }
 
 #[cfg(test)]
@@ -268,7 +269,7 @@ mod tests {
     async fn outbox_preserves_corrupt_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("outbox.json");
-        for content in ["{", "[{}]", "null"] {
+        for content in ["", "{", "[{}]", "null"] {
             std::fs::write(&path, content).unwrap();
             assert!(save(dir.path(), key("x"), "new", false).await.is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), content);

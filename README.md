@@ -3,8 +3,12 @@
 `acpclaw` connects Weixin (iLink) and QQ Bot v2 chats to local
 [Agent Client Protocol](https://agentclientprotocol.com/) agents. One daemon
 keeps a stdio process running for each configured agent. By default each chat
-gets its own session. In v0.2 you can also share one personal agent session
-across channels and schedule proactive messages.
+gets its own session. You can also share one personal agent session across
+channels, schedule proactive messages and enable private MCP tools.
+
+**Upgrading from 0.4?** Read the [0.5 changes and downgrade notes](CHANGELOG.md).
+Omitting `allow_from` with a saved Weixin QR login now admits only the scanner
+when their ID is available. Back up state before starting the new version.
 
 ```text
 Weixin long poll ─┐
@@ -29,7 +33,7 @@ acpclaw check
 
 `init-agent <name>` defaults to `./agents/<name>`. It creates missing
 `AGENTS.md` and `MEMORY.md` files and prints a pasteable `[[agents]]` entry.
-It works without a config and preserves existing notes.
+It also sets up `memory/` and `conversations/`. It works without a config and preserves existing notes.
 
 `check` validates local settings, workspaces, executables and enabled-channel
 credentials without starting agents, contacting services or writing state.
@@ -41,7 +45,9 @@ Both channels start disabled in the [example](acpclaw.example.toml).
 2. **QQ:** Set `QQ_APP_ID` and `QQ_CLIENT_SECRET` in the daemon's environment
    if using the example's QQ settings. No QR login is needed for QQ.
 3. Set `enabled = true` for at least one channel and replace the example
-   `allow_from` entries with your real sender IDs. Run:
+   `allow_from` entries with your real sender IDs. For scanner-only access
+   after Weixin QR login, remove the example Weixin `allow_from` line.
+   Check the displayed policy before starting the daemon.
 
 ```sh
 acpclaw check
@@ -68,7 +74,7 @@ permission_mode = "deny_all"
 
 [channels.weixin]
 enabled = true
-allow_from = ["peer@im.wechat"]
+# A saved scanner ID restricts access to the scanner by default.
 ```
 
 - Each `[[agents]]` needs a unique name, distinct existing workspace and
@@ -77,11 +83,24 @@ allow_from = ["peer@im.wechat"]
   beside the config. The workspace is **not a sandbox**. `auto_approve`
   (default) grants ACP permission requests; `deny_all` rejects them.
   For [private approval](docs/approvals.md), set `permission_mode = "ask"`
-  and explicitly whitelist the owner. Only actual ACP permission requests
-  are gated. The tool category alone does not confirm the intended action:
-  reject requests you cannot identify.
+  and restrict access to the owner. Notices prioritize the command over
+  the title and count omitted characters. They also show the category and
+  any available path or URL. The agent supplies these details and
+  masking is best effort. Reject requests you cannot identify. Only actual
+  ACP permission requests are gated.
 - `allow_from` checks sender IDs, including QQ member openids in groups.
-  Omitted allows everyone; `[]` denies everyone. Agent `routes` entries use
+  **Upgrade change in 0.5** — With a saved Weixin QR login, omitting this
+  field admits only the scanner. Other people who previously relied on
+  omission will be denied. To keep their access, list all trusted senders,
+  including the scanner. A different QR login takes effect on the next start.
+  With an explicit token, an older login missing the scanner ID, or QQ,
+  omission still admits everyone. Set a list or log in again for Weixin.
+  `allow_from = []` denies everyone. `allow_from = ["*"]` explicitly allows
+  everyone on either channel and cannot be mixed with IDs. It confers no
+  approval, recall or agent tool write privileges. Both `check` and `run`
+  report the effective policy and warn about open channels. The default
+  `auto_approve` can allow a sender to trigger actions without confirmation.
+  Agent `routes` entries use
   `channel` plus either `chat_id` or `peer_id`. Chat routes win over peer
   routes, then channel `default_agent`, then global `default_agent`.
   Unmatched messages are dropped.
@@ -93,7 +112,7 @@ allow_from = ["peer@im.wechat"]
 - Weixin uses the saved login and returned base URL, or `account_id` with
   `token_env`/`token`. QQ uses `app_id_env`/`app_id` and
   `client_secret_env`/`client_secret`. Choose one source per credential.
-- Keep one writer per `state_dir` (0700). Session IDs, login credentials,
+- `run` holds an exclusive lock on `state_dir` (0700). `check` does not lock it. Session IDs, login credentials,
   cursors and peer tokens are stored in private JSON files (0600). Queued
   messages are in memory. Crashed workers restart and try to reload sessions;
   interrupted prompts are not replayed.
@@ -101,7 +120,11 @@ allow_from = ["peer@im.wechat"]
 ## Agent memory
 
 `init-agent` and `run` create missing files under each agent's `home_dir`
-without replacing existing notes, including `MEMORY.md`:
+without replacing existing notes, including `MEMORY.md`. You can link
+`memory/`, `conversations/` or their files to a trusted notes directory.
+The gateway follows these links for template creation, memory reads and
+history writes. Check who can edit the targets. `/recall` skips links and
+names skipped directories. `init-agent` sends history warnings to standard error.
 
 - `memory/index.md` holds core facts and links to topic files.
 - `memory/system/definition.md` tells the agent what to keep and how to prune it.
@@ -111,10 +134,24 @@ The first prompt of each new ACP session includes both files in
 and fallback after a failed load. Resuming a session skips injection.
 Edit the files and use `/new` to pick up changes immediately.
 
+Set `save_memory_on_new = true` per agent to ask a nonempty old session to
+save durable facts before `/new`. The save runs silently with no gateway
+tools or interactive approvals. It times out after 120 seconds. Use `/stop`
+during the save to skip it. A failed or denied save is reported with the
+reset. `check` and `run` warn if `ask` or `deny_all` may prevent writes.
+Sessions from older versions have no empty flag and are treated as potentially used.
+
 Completed prompts and replies, including scheduled turns, are appended to
-`conversations/YYYY-MM-DD.md` (UTC). Search with `grep -n 'topic' conversations/*.md`.
+`conversations/YYYY-MM-DD.md` (UTC). The header records the original chat
+and sender if known, including in shared sessions. Search old and new logs
+with [`/recall`](docs/recall.md) or `grep -n 'topic' conversations/*.md`.
 These plain-text logs and memory files are shared across the agent's chats,
 even with `session_scope = "per_chat"`.
+
+If the agent stops at `max_tokens` or `max_turn_requests` with some text,
+the reply and transcript include that text and the reason it stopped.
+Failed DM delivery can be recovered with `/last`. Partial text never sends
+files or requests silence. Scheduled runs deliver it and still count as failed.
 
 ## Reply formatting
 
@@ -124,13 +161,32 @@ Set `markdown_mode` independently in `[channels.weixin]` and `[channels.qqbot]`.
 (`msg_type: 2`), with one plain-text retry if QQ rejects it. Formatting
 runs after `MEDIA:` extraction and before splitting replies into chunks.
 
-## Images and files (v0.3)
+## Voice, quotes, images and files
+
+When Weixin supplies a voice transcript, the agent sees the text prefixed
+with [语音转文字] and no audio is downloaded. Without a transcript, the
+audio is handled as a file. Voice, quoted text and filenames cannot issue
+commands. You can still quote an approval request and type /approve CODE.
+
+Weixin and QQ can supply a quoted message or just an ID. The gateway
+retains summaries of up to 50 incoming or outgoing messages per chat
+(500 characters each, 32 recent chats per channel, in memory). An ID-only
+quote shows as unavailable after restart, eviction or a missing platform
+ID. A chat or message ID over 1,024 bytes is skipped by this cache.
+Quotes are included in prompts and therefore in saved conversations.
 
 Send an attachment with or without text. When the routed turn starts,
 acpclaw saves each download under `<agent.home_dir>/.inbox/` with a unique,
 sanitized filename. The agent receives your text and a line such as
 `[Attachment saved: /srv/agent/.inbox/…-chart.png (image/png)]`.
-Files stay there until removed. The limit is 25 MiB per file in either direction.
+The limit is 25 MiB per file in either direction. When the agent advertises
+`promptCapabilities.image`, the prompt also includes up to four images of
+at most 5 MiB each. Other files are represented by their paths.
+
+By default downloads stay until removed. Set `inbox_retention_days` on an
+agent to a positive number to remove older downloads at startup and daily.
+Cleanup only checks regular files directly inside `.inbox` by modification
+time and skips links and directories. Keep files needed later elsewhere.
 
 To return files, ask the agent to put one `MEDIA:` directive per line in
 its final reply. For example:
@@ -151,6 +207,37 @@ is not a sandbox for the underlying agent.
 Weixin uses `https://novac2c.cdn.weixin.qq.com/c2c` by default. To override
 it, set `cdn_base_url` under `[channels.weixin]`.
 
+## Optional agent tools
+
+Set `tools = true` in an agent entry to offer `schedule` and `send_file`
+via stdio MCP at session creation and load. The agent must support MCP.
+The default is off. The gateway launches no public listener. It exposes
+`state_dir/mcp.sock` (0600, full path up to 103 UTF-8 bytes) and passes a
+random session token to the `acpclaw mcp` subprocess. Tokens expire on
+session replacement or agent restart. They prevent accidental cross-session
+use. A malicious agent running under the daemon's OS account can still
+access that account's files and processes.
+
+- Tools use the active chat and sender. Writes require a named sender in
+  the effective allowlist. For `shared` sessions every enabled channel
+  must have exactly one named owner. Scheduled turns have no tool access.
+  These restrictions are independent of the ACP permission request policy.
+- In DMs, `schedule` can create a message or agent prompt, list tasks or
+  cancel by ID. The gateway sends confirmation after saving. `/reminders`
+  and `/cancel` use the same IDs and 16-item limit. [Timing and examples](docs/reminders.md).
+- `send_file` sends a workspace file immediately to the current chat. Its
+  optional caption must be a single line of at most 512 characters without
+  control characters. It uses the same checks as `MEDIA:`. Neither tool
+  accepts a destination supplied by the model.
+- Keep each MCP request within 64 KiB. An oversized line or a lost socket
+  produces a JSON-RPC error. The relay continues with the next request.
+  Check the result of a write before retrying after a connection loss.
+
+**Downgrade warning.** The gateway reads v0.4 reminders. After it has saved
+new fields in `reminders.json`, v0.4 cannot read that file. Back up state
+before upgrading. Stop the daemon before restoring a backup and review
+already-delivered reminders before restarting.
+
 ## Chat commands
 
 Send a command as a standalone text message without attachments. `/help`
@@ -162,22 +249,24 @@ routing checks. Both work while the agent is busy and never reach the model.
 | `/help` | List chat commands and their effects. |
 | `/whoami` | In a DM, return only your sender ID for this channel, even in `shared` mode. Groups receive a prompt to use a DM, with no IDs. |
 | `/new` | Wait for earlier turns, then create and save a fresh session. |
-| `/stop` | Cancel the active prompt immediately, keeping queued turns. |
-| `/status` | Show agent, phase, PID, uptime, session, activity and queue depth. |
+| `/stop` | Request cancellation of the active turn, keeping queued turns. |
+| `/status` | Show worker and channel state, turn duration, queue depth and available ACP plan and token usage. |
 | `/model` | Show the current model and IDs advertised by the ACP model selector. |
-| `/model <id>` | Queue a switch to an advertised ID. The choice overrides `model` for this key across `/new` and restarts. |
+| `/model <id>` | Queue a switch to an advertised ID. The override survives `/new` and restarts while the agent offers that ID. |
 | `/queue` | [Check progress](docs/queue.md) and your own pending turns in this DM. |
 | `/clear` | Remove your waiting turns in this DM. Does not stop the active turn or remove scheduled jobs. |
 | `/approve CODE`, `/deny CODE` | Answer a one-time `ask` permission request from the original DM within 60 seconds. |
-| `/jobs` | List schedules and their last run time and outcome since startup. |
+| `/jobs` | List schedules, their last run and delivery status across restarts. |
 | `/remind 10m 水开了` | [Personal reminders](docs/reminders.md): send a one-off text after a delay. |
-| `/remind daily 08:00 早餐` | Repeat daily at Beijing time (UTC+8), not the UTC cron clock. |
+| `/remind daily 08:00 早餐` | Repeat at local wall time (Asia/Shanghai by default). |
 | `/reminders`, `/cancel <id>` | List or cancel your reminders. Proactive IM delivery is not guaranteed. |
 | `/last` | [Recover a failed reply](docs/outbox.md) as text, without running the task again. |
 | `/recall <keyword>` | [Search local notes and transcripts](docs/recall.md) in a single-owner workspace. |
 
-These personal commands are for DMs only and do not use the model. They are
-separate from configured `[[schedules]]` and do not grant shell access.
+The personal commands `/whoami`, `/queue`, `/clear`, `/approve`, `/deny`,
+`/remind`, `/reminders`, `/cancel`, `/last` and `/recall` require a DM.
+Use `/jobs` for configured schedules. Use `/reminders` for tasks created
+in the current DM.
 
 Use `/whoami` to verify an already admitted sender. It cannot bypass an
 allowlist for initial setup. Weixin returns `from_user_id`; QQ DMs return
@@ -185,7 +274,28 @@ allowlist for initial setup. Weixin returns `from_user_id`; QQ DMs return
 
 Other text goes to the agent. Each session can queue 32 turns behind its active
 turn. Replies split at 2,000 characters on Weixin and 4,000 on QQ. Typing
-indicators are best-effort on Weixin and QQ DMs.
+indicators refresh every five seconds on Weixin. QQ DMs get one best-effort
+60-second indicator to conserve the reply quota. QQ typing, approvals,
+text and media share a reply sequence. Beyond four replies in a DM or
+five in a group, remaining chunks need proactive delivery permission.
+Local replies run in chat order with separate limits per channel.
+An expired Weixin poll (`-14`) pauses polling for an hour. Check `/status`
+via another channel, stop the daemon, then run `acpclaw weixin-login`.
+
+When starting or loading a session, acpclaw clears a saved `/model` override
+that the agent no longer offers. It falls back to the configured `model` or
+the agent default and includes a notice in the next reply. Use `/model` to
+see the available choices. An unsupported `model` in the config still raises
+an error when applied.
+
+`/stop` interrupts an attachment download, worker wait or session setup,
+including `/new` and `/model`. Each worker has 30 seconds to answer
+`initialize` before a retry with backoff. For a prompt already sent,
+acpclaw sends `session/cancel` and waits up to 3 seconds for the prompt to end.
+If it stays stuck, acpclaw restarts that agent to stop the process and prevent
+late output from reaching the next turn. **This also interrupts other active
+chats on the same agent.** Interrupted prompts are never replayed. Queued
+turns wait for the worker to be ready again.
 
 ## Scheduled messages
 
@@ -194,24 +304,80 @@ indicators are best-effort on Weixin and QQ DMs.
 name = "morning"
 agent = "personal"
 cron = "0 8 * * mon-fri"
-prompt = "Summarize today's priorities from MEMORY.md."
+prompt = "Check memory/index.md for deadlines. If nothing is due, reply [SILENT]."
 deliver = { channel = "weixin", chat_type = "dm", chat_id = "peer@im.wechat" }
-gate_command = ["test", "-s", "MEMORY.md"]
+timeout_secs = 3600
+gate_command = ["test", "-s", "memory/index.md"]
 ```
 
 Give each job a unique name and choose either a positive `every_secs` (first
-run after one interval) or a **UTC** cron expression: minute, hour, day of
+run after one interval) or a five-field cron expression in the job time zone: minute, hour, day of
 month, month, weekday. Use `*`, lists, ranges, steps, or three-letter month
 and weekday names. Sunday is 0 or 7. If both day fields are restricted,
 either can match.
 
-The optional gate runs as argv in the agent workspace. Exit 0 queues the
+Top-level `timezone` accepts an IANA name such as `"America/New_York"` and
+sets the clock for cron, reminders and status displays. A schedule's
+`timezone` overrides the cron clock. If neither is set, cron uses UTC and
+reminders use Asia/Shanghai. In a daylight saving gap the job runs at the
+first valid minute. During a fold only the first occurrence is used.
+Set `catch_up_secs` on cron jobs to recover only the latest missed time after
+a restart or suspend (0 by default, maximum 86400). New jobs and changed
+expressions or clocks start fresh. A claim is written to `schedules.json`
+before enqueueing. A crash can leave an interrupted job, never an automatic
+second attempt at that occurrence. A corrupt journal is renamed to
+`schedules.json.corrupt-<id>`. Jobs restart fresh without catch-up. On
+storage errors, affected jobs skip unclaimed runs and retry storage with
+backoff from 1 to 60 seconds. After three consecutive failures each job
+tries to alert its destination once per outage. The retry timer continues
+even if that alert is delayed. `/jobs` shows completed outcomes while the
+journal is being retried. When a configured channel cannot load at startup,
+its jobs and private reminders stay unclaimed. Restore the channel and
+restart to resume under the normal catch-up and access rules.
+
+A schedule's optional `permission_mode` can restrict its agent. Unattended
+`ask` prefers one-time rejection and reports skipped operations. If the
+agent aborts the turn, the failure notice includes the count. Scheduled
+prompts time out after `timeout_secs` (60–86400, default 3600), starting
+when picked up from the queue. Agent-created prompts also get 3600 seconds.
+A timeout uses the same cancellation and possible worker restart as `/stop`.
+A final line containing just `[SILENT]`
+suppresses delivery, including media. The transcript is kept. Ordinary chat
+does not interpret this marker. Failures trigger a short notification to
+`deliver`, at most once per reason per day and at least an hour apart until
+success. Three consecutive full queues trigger a warning. Delivery errors
+are recorded in `/jobs` without another send to the same destination.
+
+The optional gate runs as argv in the agent workspace with configured
+channel secrets removed from its environment. After 60 seconds the daemon
+terminates the gate process group. Exit 0 queues the
 prompt; other exit codes silently mark it `gated`. The agent and delivery
 target are explicit: use an enabled channel and a real peer or group ID.
 Jobs share the interactive session queue, skip overlapping runs and stop
 with the daemon. Delivery depends on the platform allowing proactive sends.
 
+## Storage recovery
+
+Use `/status` for chat, history and channel warnings, `/jobs` for scheduled
+claims, `/reminders` for private tasks and `/last` for failed DM replies.
+[Storage failures and recovery](docs/storage.md) describes what is kept,
+what retries automatically and when to repair a file before restarting.
+Storage warnings appear once per incident in chat. Scheduled messages
+omit these notices. Use `/status` to see ongoing problems.
+A failed session load can start a fresh session. The next reply warns
+about the lost context. Missing approval, incomplete turns and empty
+agent responses also get an explanation. Check the result before retrying
+an operation. Failed local replies are counted per channel in `/status`.
+
 ## Raspberry Pi with runit
+
+Budget about 20 MiB for both quote caches and the 4,096-entry deduplication
+table, plus headroom for the allocator, media transfers and agent processes.
+In a 64-bit Linux test, live allocations at first fill were about 1.2 MiB
+with short text and 18 MiB with 1,024-byte IDs and four-byte characters.
+Longer platform IDs in the deduplication table can use more. Sessions and
+peer context grow with the number of admitted chats. Use a short allowlist
+on small systems.
 
 On a 64-bit Pi, build as above and install `target/release/acpclaw` in
 `/usr/local/bin`. Set up the agent, workspace, config and login as the service
@@ -239,8 +405,16 @@ sudo sv status /etc/service/acpclaw
 Check `/status` in chat. Use `sudo sv down /etc/service/acpclaw` before
 repeating login and `sudo sv up /etc/service/acpclaw` afterward.
 
-## Offline tests
+## Local checks
 
-After `cargo fetch --locked`, run `RUST_TEST_THREADS=2 cargo test --locked --offline`.
+With the Rust 1.88 toolchain, rustfmt, Clippy and cached dependencies
+(`cargo fetch --locked`), run the following checks.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+RUST_TEST_THREADS=2 cargo test --locked --offline
+```
+
 Tests use loopback HTTP/WebSocket servers and a Rust mock agent. No live
 accounts or installed agent are required.

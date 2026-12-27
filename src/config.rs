@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -13,6 +14,7 @@ use crate::types::{ChannelKind, ChatKey, ChatType};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub timezone: Option<String>,
     #[serde(default = "default_log_level")]
     pub log_level: String,
     #[serde(default = "default_state_dir")]
@@ -34,6 +36,10 @@ fn default_state_dir() -> PathBuf {
 }
 
 impl Config {
+    pub(crate) fn reminder_zone(&self) -> &str {
+        self.timezone.as_deref().unwrap_or("Asia/Shanghai")
+    }
+
     /// Parse and resolve paths relative to the configuration file.
     ///
     /// `~/` in `state_dir` and in each agent `home_dir` is expanded, relative
@@ -71,6 +77,68 @@ impl Config {
     /// login under `state_dir` is consulted read-only: `check` never writes
     /// state.
     pub fn validate(&self) -> Result<()> {
+        let needs_login = self.validate_settings()?;
+        self.saved_login(needs_login).map(|_| ())
+    }
+
+    /// Resolve the saved account and its access policy together, once per
+    /// startup. The channel and router must use the same login even if the
+    /// credentials file is replaced while the daemon is starting.
+    /// Returns true if access was restricted to the scanner.
+    pub fn prepare(&mut self) -> Result<bool> {
+        let needs_login = self.validate_settings()?;
+        self.apply_login(needs_login)
+    }
+
+    /// An unavailable saved login need not disable a healthy QQ channel.
+    /// Keep Weixin marked as configured for single-owner privilege checks.
+    /// None means the daemon must not start the Weixin channel.
+    pub fn prepare_for_run(&mut self) -> Result<Option<bool>> {
+        let needs_login = self.validate_settings()?;
+        match self.apply_login(needs_login) {
+            Err(error) if self.channels.qqbot.enabled => {
+                eprintln!(
+                    "warning: Weixin disabled, check weixin-credentials.json and run weixin-login before restarting. {error}"
+                );
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    fn saved_login(&self, needs_login: bool) -> Result<Option<WeixinCredentials>> {
+        let wx = &self.channels.weixin;
+        if needs_login {
+            let saved = validate_saved_weixin_credentials(self, wx.account_id.as_deref())?;
+            if wx.allow_from.is_none() && saved.ilink_user_id == "*" {
+                bail!("channels.weixin: invalid saved user ID, run weixin-login again");
+            }
+            reqwest::header::HeaderValue::from_str(&saved.bot_token)
+                .context("channels.weixin: invalid saved token, run weixin-login again")?;
+            Ok(Some(saved))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn apply_login(&mut self, needs_login: bool) -> Result<bool> {
+        let Some(saved) = self.saved_login(needs_login)? else {
+            return Ok(false);
+        };
+        let wx = &mut self.channels.weixin;
+        wx.token = Some(saved.bot_token);
+        wx.account_id = Some(saved.account_id);
+        if let Some(url) = saved.base_url {
+            wx.base_url = url;
+        }
+        if wx.allow_from.is_none() && !saved.ilink_user_id.trim().is_empty() {
+            wx.allow_from = Some(vec![saved.ilink_user_id]);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn validate_settings(&self) -> Result<bool> {
         let level = self.log_level.trim().to_ascii_lowercase();
         if !matches!(
             level.as_str(),
@@ -191,12 +259,21 @@ impl Config {
         }
 
         check_agent_ref(self.default_agent.as_deref(), "default_agent", &names)?;
+        if let Some(zone) = &self.timezone {
+            crate::scheduler::zone(zone).context("timezone: expected an IANA zone name")?;
+        }
+        if self.agents.iter().any(|a| a.tools) {
+            crate::mcp::path(&self.state_dir)?;
+        }
         let mut jobs = HashSet::new();
         for (i, job) in self.schedules.iter().enumerate() {
             if job.name.trim().is_empty() || !jobs.insert(job.name.trim()) {
                 bail!("schedules[{i}].name: must be unique and non-blank");
             }
             check_agent_ref(Some(&job.agent), &format!("schedules[{i}].agent"), &names)?;
+            if !(60..=86400).contains(&job.timeout_secs) {
+                bail!("schedules[{i}].timeout_secs: expected 60..=86400");
+            }
             if job.prompt.trim().is_empty() {
                 bail!("schedules[{i}].prompt: must not be blank");
             }
@@ -210,6 +287,23 @@ impl Config {
                 || job.gate_command.iter().any(|s| s.contains('\0'))
             {
                 bail!("schedules[{i}].gate_command: invalid command");
+            }
+            if let Some(zone) = &job.timezone {
+                crate::scheduler::zone(zone).with_context(|| {
+                    format!("schedules[{i}].timezone: expected an IANA zone name")
+                })?;
+            }
+            if job
+                .catch_up_secs
+                .is_some_and(|secs| secs > 86400 || job.cron.is_none())
+            {
+                bail!("schedules[{i}].catch_up_secs: only valid for cron, maximum 86400");
+            }
+            let agent = self.agents.iter().find(|a| a.name == job.agent).unwrap();
+            if let Some(mode) = job.permission_mode
+                && !agent.permission_mode.permits(mode)
+            {
+                bail!("schedules[{i}].permission_mode: cannot relax the agent's permission mode");
             }
             crate::scheduler::Timing::parse(job)
                 .with_context(|| format!("schedules[{i}]: invalid every_secs or cron"))?;
@@ -237,12 +331,7 @@ impl Config {
             "channels.weixin.default_agent",
             &names,
         )?;
-        if weixin.enabled {
-            let token = weixin.resolved_token()?;
-            if token.is_none() {
-                validate_saved_weixin_credentials(self, weixin.account_id.as_deref())?;
-            }
-        }
+        let needs_login = weixin.enabled && weixin.resolved_token()?.is_none();
 
         // --- QQBot channel --------------------------------------------------
         let qqbot = &self.channels.qqbot;
@@ -277,7 +366,7 @@ impl Config {
             }
         }
 
-        Ok(())
+        Ok(needs_login)
     }
 }
 
@@ -300,8 +389,17 @@ fn check_agent_ref(value: Option<&str>, field: &str, names: &HashSet<String>) ->
     Ok(())
 }
 
+/// Apply the effective sender list before caching peer data, then check
+/// again in the router for every channel, including custom implementations.
+pub(crate) fn admits(allow_from: Option<&[String]>, peer_id: &str) -> bool {
+    allow_from.is_none_or(|ids| ids.iter().any(|id| id == "*" || id == peer_id))
+}
+
 fn check_allow_from(allow_from: Option<&Vec<String>>, field: &str) -> Result<()> {
     if let Some(entries) = allow_from {
+        if entries.len() > 1 && entries.iter().any(|entry| entry == "*") {
+            bail!("{field}: wildcard * must be the only entry");
+        }
         for (index, entry) in entries.iter().enumerate() {
             if entry.trim().is_empty() {
                 bail!("{field}[{index}]: peer id must not be blank");
@@ -394,24 +492,17 @@ pub(crate) fn validate_http_url(value: &str, field: &str) -> Result<()> {
 fn validate_saved_weixin_credentials(
     config: &Config,
     account_selector: Option<&str>,
-) -> Result<()> {
+) -> Result<WeixinCredentials> {
     let path = expand_tilde(&config.state_dir)?.join("weixin-credentials.json");
-    let content = fs::read_to_string(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!(
-                "channels.weixin.token: no token or token_env configured and no saved credentials found at `{}` (run `acpclaw weixin-login` or set a token)",
-                path.display()
-            )
-        } else {
-            anyhow::anyhow!(
-                "channels.weixin.token: cannot read saved credentials at `{}`: {e}",
-                path.display()
-            )
-        }
-    })?;
-    let saved: WeixinCredentials = serde_json::from_str(&content).map_err(|e| {
+    let content = crate::state::read_state_file(&path)
+        .with_context(||format!("channels.weixin.token: cannot read saved credentials at `{}`",path.display()))?
+        .with_context(||format!(
+            "channels.weixin.token: no token or token_env configured and no saved credentials found at `{}` (run `acpclaw weixin-login` or set a token)",
+            path.display()
+        ))?;
+    let saved: WeixinCredentials = serde_json::from_str(&content).map_err(|_| {
         anyhow::anyhow!(
-            "channels.weixin: saved credentials at `{}` are malformed: {e}",
+            "channels.weixin: saved credentials at `{}` are malformed",
             path.display()
         )
     })?;
@@ -427,21 +518,14 @@ fn validate_saved_weixin_credentials(
     if account_selector.is_some_and(|selector| selector != saved.account_id) {
         bail!("channels.weixin.account_id: selector does not match the saved credentials account");
     }
-    Ok(())
+    Ok(saved)
 }
 
 fn validate_executable(agent: &AgentConfig, index: usize, canonical_home: &Path) -> Result<()> {
     let field = format!("agents[{index}].command");
     let program = &agent.command[0];
     if program.contains('/') {
-        let program_path = Path::new(program);
-        let candidate = if program_path.is_absolute() {
-            program_path.to_path_buf()
-        } else {
-            canonical_home.join(program_path)
-        };
-        check_executable_file(&candidate, &field, program)?;
-        return Ok(());
+        return check_executable_file(&canonical_home.join(program), &field, program);
     }
 
     // Bare program name: search the effective PATH (the agent's own `env`
@@ -456,23 +540,8 @@ fn validate_executable(agent: &AgentConfig, index: usize, canonical_home: &Path)
             )
         })?,
     };
-    if path_var.is_empty() {
-        // An empty PATH element denotes the current directory (home_dir).
-        if is_executable_file(&canonical_home.join(program)) {
-            return Ok(());
-        }
-        bail!(
-            "{field}: executable `{program}` not found in the effective PATH for agent `{}`",
-            agent.name
-        );
-    }
     for dir in env::split_paths(&path_var) {
-        let dir = if dir.is_absolute() {
-            dir
-        } else {
-            canonical_home.join(dir)
-        };
-        if is_executable_file(&dir.join(program)) {
+        if is_executable_file(&canonical_home.join(dir).join(program)) {
             return Ok(());
         }
     }
@@ -502,44 +571,23 @@ fn check_executable_file(path: &Path, field: &str, program: &str) -> Result<()> 
             path.display()
         );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            bail!(
-                "{field}: executable `{program}` at `{}` is not executable",
-                path.display()
-            );
-        }
+    if metadata.permissions().mode() & 0o111 == 0 {
+        bail!(
+            "{field}: executable `{program}` at `{}` is not executable",
+            path.display()
+        );
     }
     Ok(())
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        return metadata.permissions().mode() & 0o111 != 0;
-    }
-    #[allow(unreachable_code)]
-    true
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(home));
-    }
-    #[cfg(windows)]
-    if let Some(home) = env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(home));
-    }
-    None
+    env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn expand_tilde(path: &Path) -> Result<PathBuf> {
@@ -573,37 +621,34 @@ fn expand_tilde_with(path: &Path, home: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-fn config_base_dir(path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() {
-        match path.parent() {
-            Some(parent) => Ok(parent.to_path_buf()),
-            None => Ok(PathBuf::from("/")),
-        }
-    } else {
-        let cwd = env::current_dir().context("cannot determine the current directory")?;
-        match cwd.join(path).parent() {
-            Some(parent) => Ok(parent.to_path_buf()),
-            None => Ok(cwd),
-        }
-    }
-}
-
 fn resolve_config_path(config_path: &Path, raw: &Path) -> Result<PathBuf> {
     if raw.as_os_str().is_empty() {
         return Ok(PathBuf::new());
     }
-    let expanded = expand_tilde(raw)?;
+    let parent = config_path.parent().context("missing config file name")?;
+    let expanded = parent.join(expand_tilde(raw)?);
     let resolved = if expanded.is_absolute() {
         expanded
     } else {
-        config_base_dir(config_path)?.join(expanded)
+        env::current_dir()
+            .context("cannot determine the current directory")?
+            .join(expanded)
     };
     Ok(fs::canonicalize(&resolved).unwrap_or(resolved))
+}
+
+pub(crate) const fn default_schedule_timeout() -> u64 {
+    3600
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
+    #[serde(default = "default_schedule_timeout")]
+    pub timeout_secs: u64,
+    pub timezone: Option<String>,
+    pub catch_up_secs: Option<u64>,
+    pub permission_mode: Option<PermissionMode>,
     pub name: String,
     pub agent: String,
     pub every_secs: Option<u64>,
@@ -643,6 +688,12 @@ impl SessionScope {
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     #[serde(default)]
+    pub tools: bool,
+    #[serde(default)]
+    pub save_memory_on_new: bool,
+    #[serde(default)]
+    pub inbox_retention_days: u32,
+    #[serde(default)]
     pub session_scope: SessionScope,
     pub name: String,
     pub home_dir: PathBuf,
@@ -663,6 +714,12 @@ pub enum PermissionMode {
     AutoApprove,
     DenyAll,
     Ask,
+}
+
+impl PermissionMode {
+    pub(crate) fn permits(self, requested: Self) -> bool {
+        self == Self::AutoApprove || self == requested || requested == Self::DenyAll
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -868,10 +925,14 @@ mod tests {
         let executable = bin.join("agent-bin");
         write_executable(&executable, true);
         Config {
+            timezone: None,
             log_level: "info".into(),
             state_dir: dir.join("state"),
             default_agent: Some("personal".into()),
             agents: vec![AgentConfig {
+                tools: false,
+                save_memory_on_new: false,
+                inbox_retention_days: 0,
                 name: "personal".into(),
                 home_dir: home,
                 command: vec![executable.to_string_lossy().into_owned()],
@@ -1036,6 +1097,48 @@ mod tests {
     }
 
     #[test]
+    fn v04_config_keeps_default_clocks_and_tools_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            r#"
+            default_agent="old"
+            [[agents]]
+            name="old"
+            command=["true"]
+            home_dir="."
+            [[schedules]]
+            name="morning"
+            agent="old"
+            cron="0 8 * * *"
+            prompt="brief"
+            deliver={channel="weixin",chat_type="dm",chat_id="me"}
+        "#,
+        );
+        let cfg = Config::load(&path).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.reminder_zone(), "Asia/Shanghai");
+        assert_eq!(cfg.log_level, "info");
+        assert_eq!(default_state_dir(), PathBuf::from("~/.local/state/acpclaw"));
+        assert_eq!(cfg.agents[0].session_scope, SessionScope::PerChat);
+        assert_eq!(cfg.agents[0].permission_mode, PermissionMode::AutoApprove);
+        assert!(cfg.agents[0].model.is_none());
+        assert!(!cfg.channels.weixin.enabled && !cfg.channels.qqbot.enabled);
+        assert!(
+            cfg.channels.weixin.allow_from.is_none() && cfg.channels.qqbot.allow_from.is_none()
+        );
+        assert!(cfg.channels.weixin.markdown_mode == WeixinMarkdownMode::Strip);
+        assert!(cfg.channels.qqbot.markdown_mode == QqbotMarkdownMode::Strip);
+        assert!(cfg.timezone.is_none() && cfg.schedules[0].timezone.is_none());
+        assert_eq!(cfg.schedules[0].catch_up_secs, None);
+        assert_eq!(cfg.schedules[0].timeout_secs, 3600);
+        assert_eq!(cfg.schedules[0].permission_mode, None);
+        assert!(!cfg.agents[0].tools);
+        assert!(!cfg.agents[0].save_memory_on_new);
+        assert_eq!(cfg.agents[0].inbox_retention_days, 0);
+    }
+
+    #[test]
     fn schedules_validate_references_fields_and_timing() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = valid_config(dir.path());
@@ -1107,34 +1210,35 @@ mod tests {
         config.validate().unwrap();
     }
 
+    #[track_caller]
+    fn assert_invalid(config: &Config, expected: &[&str]) {
+        let error = format!("{:#}", config.validate().unwrap_err());
+        for field in expected {
+            assert!(error.contains(field), "missing {field:?} in {error}");
+        }
+    }
+
     #[test]
     fn validate_rejects_bad_log_level_empty_agents_and_unknown_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = valid_config(dir.path());
         config.log_level = "bogus".into();
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("log_level"), "{err:#}");
+        assert_invalid(&config, &["log_level"]);
 
         config.log_level = "INFO".into();
         config.validate().unwrap();
 
         let mut config = valid_config(dir.path());
         config.agents.clear();
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("agents"), "{err:#}");
+        assert_invalid(&config, &["agents"]);
 
         let mut config = valid_config(dir.path());
         config.default_agent = Some("ghost".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("default_agent"), "{err:#}");
+        assert_invalid(&config, &["default_agent"]);
 
         let mut config = valid_config(dir.path());
         config.channels.weixin.default_agent = Some("ghost".into());
-        let err = config.validate().unwrap_err();
-        assert!(
-            format!("{err:#}").contains("channels.weixin.default_agent"),
-            "{err:#}"
-        );
+        assert_invalid(&config, &["channels.weixin.default_agent"]);
     }
 
     #[test]
@@ -1144,8 +1248,7 @@ mod tests {
         let mut second = config.agents[0].clone();
         second.name = "personal".into();
         config.agents.push(second);
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("name"), "{err:#}");
+        assert_invalid(&config, &["name"]);
 
         // Distinct directory for the second agent, but a symlink back to the
         // first workspace must still be rejected via canonicalization.
@@ -1163,8 +1266,7 @@ mod tests {
             let first_home = config.agents[0].home_dir.clone();
             std::os::unix::fs::symlink(&first_home, &link).unwrap();
             config.agents[1].home_dir = link;
-            let err = config.validate().unwrap_err();
-            assert!(format!("{err:#}").contains("home_dir"), "{err:#}");
+            assert_invalid(&config, &["home_dir"]);
         }
     }
 
@@ -1173,14 +1275,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = valid_config(dir.path());
         config.agents[0].home_dir = dir.path().join("does-not-exist");
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("home_dir"), "{err:#}");
+        assert_invalid(&config, &["home_dir"]);
 
         let file = dir.path().join("afile");
         fs::write(&file, "x").unwrap();
         config.agents[0].home_dir = file;
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("not a directory"), "{err:#}");
+        assert_invalid(&config, &["not a directory"]);
     }
 
     #[test]
@@ -1189,19 +1289,15 @@ mod tests {
 
         let mut config = valid_config(dir.path());
         config.agents[0].command = Vec::new();
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("command"), "{err:#}");
+        assert_invalid(&config, &["command"]);
 
         let mut config = valid_config(dir.path());
         config.agents[0].command = vec!["  ".into()];
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("command"), "{err:#}");
+        assert_invalid(&config, &["command"]);
 
         let mut config = valid_config(dir.path());
         config.agents[0].command = vec![dir.path().join("missing-bin").display().to_string()];
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("command"), "{err:#}");
-        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+        assert_invalid(&config, &["command", "not found"]);
 
         #[cfg(unix)]
         {
@@ -1209,8 +1305,7 @@ mod tests {
             let plain = dir.path().join("plain-bin");
             write_executable(&plain, false);
             config.agents[0].command = vec![plain.display().to_string()];
-            let err = config.validate().unwrap_err();
-            assert!(format!("{err:#}").contains("not executable"), "{err:#}");
+            assert_invalid(&config, &["not executable"]);
         }
     }
 
@@ -1224,6 +1319,17 @@ mod tests {
         write_executable(&home.join("local-agent"), true);
         config.agents[0].command = vec!["./local-agent".into()];
         config.validate().unwrap();
+
+        // Each empty PATH entry, even a completely empty PATH, means the child cwd.
+        config.agents[0].command = vec!["local-agent".into()];
+        for path in ["", ":elsewhere", "elsewhere:", "left::right"] {
+            config.agents[0].env.insert("PATH".into(), path.into());
+            config.validate().unwrap();
+        }
+        config.agents[0]
+            .env
+            .insert("PATH".into(), "elsewhere".into());
+        assert_invalid(&config, &["local-agent", "not found"]);
 
         // Bare name found via the agent's own PATH override.
         let bin = dir.path().join("pathbin");
@@ -1247,9 +1353,7 @@ mod tests {
         config.agents[0]
             .env
             .insert("PATH".into(), empty.display().to_string());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("command"), "{err:#}");
-        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+        assert_invalid(&config, &["command", "not found"]);
     }
 
     #[test]
@@ -1263,18 +1367,15 @@ mod tests {
 
         let mut config = valid_config(dir.path());
         config.agents[0].routes = vec![route(Some("c"), Some("p"))];
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("routes[0]"), "{err:#}");
+        assert_invalid(&config, &["routes[0]"]);
 
         let mut config = valid_config(dir.path());
         config.agents[0].routes = vec![route(None, None)];
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("routes[0]"), "{err:#}");
+        assert_invalid(&config, &["routes[0]"]);
 
         let mut config = valid_config(dir.path());
         config.agents[0].routes = vec![route(Some("  "), None)];
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("chat_id"), "{err:#}");
+        assert_invalid(&config, &["chat_id"]);
 
         // Duplicate chat selector claimed by two agents is ambiguous.
         let mut config = valid_config(dir.path());
@@ -1286,8 +1387,7 @@ mod tests {
         config.agents[0].routes = vec![route(Some("group-1"), None)];
         second.routes = vec![route(Some("group-1"), None)];
         config.agents.push(second);
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("ambiguous"), "{err:#}");
+        assert_invalid(&config, &["ambiguous"]);
 
         // The same value used once as chat_id and once as peer_id is not
         // ambiguous: chat matching takes precedence.
@@ -1301,18 +1401,15 @@ mod tests {
 
         let mut config = valid_config(dir.path());
         config.agents[0].env.insert("BAD=NAME".into(), "x".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("env"), "{err:#}");
+        assert_invalid(&config, &["env"]);
 
         let mut config = valid_config(dir.path());
         config.agents[0].model = Some(" ".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("model"), "{err:#}");
+        assert_invalid(&config, &["model"]);
 
         let mut config = valid_config(dir.path());
         config.channels.qqbot.allow_from = Some(vec!["ok".into(), " ".into()]);
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("allow_from"), "{err:#}");
+        assert_invalid(&config, &["allow_from"]);
 
         // Empty allowlist is valid and means "deny everyone".
         let mut config = valid_config(dir.path());
@@ -1352,25 +1449,21 @@ mod tests {
         let mut config = valid_config(dir.path());
         config.channels.weixin.token = Some("t".into());
         config.channels.weixin.token_env = Some("SOME_ENV".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("token"), "{err:#}");
+        assert_invalid(&config, &["token"]);
 
         let mut config = valid_config(dir.path());
         config.channels.qqbot.app_id = Some("a".into());
         config.channels.qqbot.app_id_env = Some("SOME_ENV".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("app_id"), "{err:#}");
+        assert_invalid(&config, &["app_id"]);
 
         let mut config = valid_config(dir.path());
         config.channels.qqbot.client_secret = Some("s".into());
         config.channels.qqbot.client_secret_env = Some("SOME_ENV".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("client_secret"), "{err:#}");
+        assert_invalid(&config, &["client_secret"]);
 
         let mut config = valid_config(dir.path());
         config.channels.qqbot.app_id = Some(" ".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("app_id"), "{err:#}");
+        assert_invalid(&config, &["app_id"]);
     }
 
     #[test]
@@ -1382,19 +1475,15 @@ mod tests {
 
         let mut config = valid_config(dir.path());
         config.channels.qqbot.enabled = true;
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("app_id"), "{err:#}");
+        assert_invalid(&config, &["app_id"]);
 
         config.channels.qqbot.app_id = Some("app-1".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("client_secret"), "{err:#}");
+        assert_invalid(&config, &["client_secret"]);
 
         config.channels.qqbot.app_id = None;
         config.channels.qqbot.app_id_env = Some("ACPCAW_TEST_QQ_APP".into());
         config.channels.qqbot.client_secret_env = Some("ACPCAW_TEST_QQ_SECRET".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("ACPCAW_TEST_QQ_APP"), "{err:#}");
-        assert!(format!("{err:#}").contains("app_id_env"), "{err:#}");
+        assert_invalid(&config, &["ACPCAW_TEST_QQ_APP", "app_id_env"]);
 
         set_env("ACPCAW_TEST_QQ_APP", Some("app-1"));
         set_env("ACPCAW_TEST_QQ_SECRET", Some("secret-1"));
@@ -1411,6 +1500,21 @@ mod tests {
     }
 
     #[test]
+    fn check_and_run_do_not_follow_links_to_replaced_login_files() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = valid_config(dir.path());
+        cfg.channels.weixin.enabled = true;
+        write_saved_credentials(&cfg, "acct-1");
+        let login = cfg.state_dir.join("weixin-credentials.json");
+        let old = dir.path().join("backup.json");
+        fs::rename(&login, &old).unwrap();
+        std::os::unix::fs::symlink(&old, login).unwrap();
+        assert!(cfg.validate().is_err());
+        assert!(cfg.prepare_for_run().is_err());
+    }
+
+    #[test]
     fn enabled_weixin_needs_token_or_saved_login() {
         let _guard = ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1419,8 +1523,7 @@ mod tests {
         // No token and no saved login: rejected.
         let mut config = valid_config(dir.path());
         config.channels.weixin.enabled = true;
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("weixin"), "{err:#}");
+        assert_invalid(&config, &["weixin"]);
 
         // Saved login satisfies it when the account selector matches.
         write_saved_credentials(&config, "acct-1");
@@ -1428,25 +1531,19 @@ mod tests {
         config.channels.weixin.account_id = Some("acct-1".into());
         config.validate().unwrap();
         config.channels.weixin.account_id = Some("other".into());
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("account_id"), "{err:#}");
+        assert_invalid(&config, &["account_id"]);
         config.channels.weixin.account_id = None;
 
         // A malformed saved file is reported, not silently ignored.
         fs::write(config.state_dir.join("weixin-credentials.json"), "not json").unwrap();
-        let err = config.validate().unwrap_err();
-        assert!(format!("{err:#}").contains("malformed"), "{err:#}");
+        assert_invalid(&config, &["malformed"]);
 
         // An explicit token_env does not need the saved login, but the
         // environment variable must exist.
         let mut config = valid_config(dir.path());
         config.channels.weixin.enabled = true;
         config.channels.weixin.token_env = Some("ACPCAW_TEST_WX_TOKEN".into());
-        let err = config.validate().unwrap_err();
-        assert!(
-            format!("{err:#}").contains("ACPCAW_TEST_WX_TOKEN"),
-            "{err:#}"
-        );
+        assert_invalid(&config, &["ACPCAW_TEST_WX_TOKEN"]);
         set_env("ACPCAW_TEST_WX_TOKEN", Some("tok"));
         assert!(
             config

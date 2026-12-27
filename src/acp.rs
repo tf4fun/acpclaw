@@ -1,6 +1,9 @@
 //! Resident ACP workers: one supervised stdio child per configured agent,
 //! kept alive across chats and restarted with backoff after a crash.
 
+mod preview;
+pub use preview::ApprovalDetails;
+pub(crate) use preview::clean_summary;
 mod transport;
 mod worker;
 
@@ -24,6 +27,8 @@ pub enum WorkerPhase {
 }
 
 pub struct WorkerStatus {
+    pub plan: Option<String>,
+    pub usage: Option<String>,
     pub phase: WorkerPhase,
     pub pid: Option<u32>,
     pub uptime: Option<Duration>,
@@ -33,8 +38,23 @@ pub struct WorkerStatus {
 
 pub enum TurnResult {
     Completed(String),
+    /// Limit reached with useful text. Never execute directives from this body.
+    Partial(String),
     Cancelled,
 }
+
+/// Cancellation of a queued /new or /model command has no reply of its
+/// own. The router already acknowledged /stop.
+#[derive(Debug)]
+pub(crate) struct TurnCancelled;
+
+impl std::fmt::Display for TurnCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("turn cancelled")
+    }
+}
+
+impl std::error::Error for TurnCancelled {}
 
 #[derive(Clone, Debug)]
 pub struct ModelInfo {
@@ -43,11 +63,48 @@ pub struct ModelInfo {
     pub config_id: agent_client_protocol::schema::v1::SessionConfigId,
 }
 
-pub type Approval =
-    Arc<dyn Fn(&'static str) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+    Cancelled,
+}
+
+pub type Approval = Arc<
+    dyn Fn(ApprovalDetails) -> futures::future::BoxFuture<'static, ApprovalDecision> + Send + Sync,
+>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Scheduled {
+    pub permission_mode: Option<crate::config::PermissionMode>,
+    pub skipped: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Default)]
+pub struct PromptContext {
+    pub(crate) saving_memory: bool,
+    pub(crate) images: Vec<crate::media::PromptImage>,
+    pub(crate) sender: Option<String>,
+    pub(crate) tools: Option<crate::mcp::Handler>,
+    pub(crate) scheduled: Option<Scheduled>,
+    pub(crate) approval: Option<Approval>,
+}
+
+pub struct SessionReset {
+    pub session_id: SessionId,
+    pub memory_failed: bool,
+}
 
 /// Stable handle across child restarts. The router owns per-session ordering.
 pub trait ResidentWorker: Send + Sync {
+    fn prompt_with_context(
+        &self,
+        chat: ChatKey,
+        text: String,
+        context: PromptContext,
+    ) -> BoxFuture<'_, Result<TurnResult>> {
+        self.prompt_with_approval(chat, text, context.approval)
+    }
     fn prompt_with_approval(
         &self,
         chat: ChatKey,
@@ -59,10 +116,25 @@ pub trait ResidentWorker: Send + Sync {
     fn model(&self, _chat: ChatKey, _id: Option<String>) -> BoxFuture<'_, Result<ModelInfo>> {
         Box::pin(async { anyhow::bail!("model selection unsupported by this worker") })
     }
+    fn storage_warnings(&self, _chat: &ChatKey) -> Vec<&'static str> {
+        Vec::new()
+    }
+    /// Consume one-time session and approval notices for the next chat reply.
+    fn take_notice(&self, _chat: &ChatKey) -> Option<String> {
+        None
+    }
     /// Aggregate live agent text updates until the prompt response arrives.
     fn prompt(&self, chat: ChatKey, text: String) -> BoxFuture<'_, Result<TurnResult>>;
     fn new_session(&self, chat: ChatKey) -> BoxFuture<'_, Result<SessionId>>;
-    /// False if no prompt was in flight for this chat.
+    fn reset_session(&self, chat: ChatKey) -> BoxFuture<'_, Result<SessionReset>> {
+        Box::pin(async move {
+            Ok(SessionReset {
+                session_id: self.new_session(chat).await?,
+                memory_failed: false,
+            })
+        })
+    }
+    /// False if no turn is in flight for this chat.
     fn cancel(&self, chat: ChatKey) -> BoxFuture<'_, Result<bool>>;
     fn status(&self, chat: &ChatKey) -> WorkerStatus;
 }
@@ -87,5 +159,57 @@ pub async fn start_with_channels(
     channels: &Channels,
     state: Arc<dyn StateStore>,
 ) -> Result<Arc<dyn WorkerPool>> {
-    worker::start_pool(agents, channels.secret_env_names(), state).await
+    anyhow::ensure!(
+        !agents.iter().any(|a| a.tools),
+        "use start_configured for agents with tools"
+    );
+    worker::start_pool(agents, channels.secret_env_names(), state, None).await
+}
+
+/// Start workers with a private MCP relay if requested. A caller requiring
+/// all configured tools can rely on startup failing if the socket cannot bind.
+/// The executable is resolved by the caller once at startup.
+pub async fn start_configured(
+    config: &crate::config::Config,
+    state: Arc<dyn StateStore>,
+    executable: std::path::PathBuf,
+) -> Result<Arc<dyn WorkerPool>> {
+    configured_pool(config, state, executable, true).await
+}
+
+/// Keep chat available when only the optional local relay fails. Do not
+/// advertise tools, substitute another socket, or remove a non-socket.
+pub async fn start_daemon(
+    config: &crate::config::Config,
+    state: Arc<dyn StateStore>,
+    executable: std::path::PathBuf,
+) -> Result<Arc<dyn WorkerPool>> {
+    configured_pool(config, state, executable, false).await
+}
+
+async fn configured_pool(
+    config: &crate::config::Config,
+    state: Arc<dyn StateStore>,
+    executable: std::path::PathBuf,
+    require_tools: bool,
+) -> Result<Arc<dyn WorkerPool>> {
+    let server = if config.agents.iter().any(|a| a.tools) {
+        match crate::mcp::Server::start(&config.state_dir, executable) {
+            Ok(server) => Some(server),
+            Err(error) if require_tools => return Err(error),
+            Err(error) => {
+                eprintln!("warning: MCP tools disabled, check mcp.sock and restart. {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    worker::start_pool(
+        &config.agents,
+        config.channels.secret_env_names(),
+        state,
+        server,
+    )
+    .await
 }

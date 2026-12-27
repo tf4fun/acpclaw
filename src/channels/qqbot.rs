@@ -18,9 +18,10 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::Channel;
+use super::{Channel, value_to_string};
 use crate::config::{QqbotConfig, QqbotMarkdownMode};
 use crate::media::{self, MediaKind};
 use crate::types::InboundAttachment;
@@ -38,18 +39,6 @@ const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(120);
 const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(45_000);
-
-fn now() -> tokio::time::Instant {
-    tokio::time::Instant::now()
-}
-
-fn value_to_string(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    }
-}
 
 /// `expires_in` may be a JSON string or a JSON integer.
 fn parse_expires_in(value: Option<&Value>) -> u64 {
@@ -104,7 +93,7 @@ fn percent_encode_segment(segment: &str) -> String {
 
 struct CachedToken {
     token: String,
-    expires_at: tokio::time::Instant,
+    expires_at: Instant,
 }
 
 struct TokenManager {
@@ -133,7 +122,7 @@ impl TokenManager {
 
     fn fresh(cached: &Option<CachedToken>) -> Option<String> {
         let cached = cached.as_ref()?;
-        let remaining = cached.expires_at.saturating_duration_since(now());
+        let remaining = cached.expires_at.saturating_duration_since(Instant::now());
         if remaining >= TOKEN_REFRESH_MARGIN {
             Some(cached.token.clone())
         } else {
@@ -178,7 +167,7 @@ impl TokenManager {
         let (token, expires_in) = parse_token_response(&parsed)?;
         let ttl = Duration::from_secs(expires_in);
         *lock = Some(CachedToken {
-            expires_at: now()
+            expires_at: Instant::now()
                 .checked_add(ttl)
                 .context("invalid qqbot token expiry")?,
             token: token.clone(),
@@ -198,6 +187,10 @@ struct GatewaySession {
 }
 
 struct QqbotChannel {
+    allow_from: Option<Vec<String>>,
+    quotes: super::quotes::Quotes,
+    suspended: std::sync::atomic::AtomicBool,
+    reconnecting: std::sync::atomic::AtomicBool,
     markdown_mode: QqbotMarkdownMode,
     client: reqwest::Client,
     token_manager: Arc<TokenManager>,
@@ -207,6 +200,23 @@ struct QqbotChannel {
 enum ConnectionOutcome {
     Shutdown,
     Reconnect,
+    NonRetryable(u16),
+}
+
+impl GatewaySession {
+    fn on_close(&mut self, code: u16) -> ConnectionOutcome {
+        match code {
+            4006 | 4007 | 4900..=4913 => {
+                tracing::warn!(code, "qqbot session invalid, reconnecting with Identify");
+                *self = Self::default();
+                ConnectionOutcome::Reconnect
+            }
+            4001 | 4002 | 4010..=4014 | 4914 | 4915 => ConnectionOutcome::NonRetryable(code),
+            // 4008 and 4009 permit Resume. Preserve the existing behavior
+            // for other disconnects unless QQ explicitly forbids Resume.
+            _ => ConnectionOutcome::Reconnect,
+        }
+    }
 }
 
 impl QqbotChannel {
@@ -218,7 +228,7 @@ impl QqbotChannel {
     }
 
     async fn discover_gateway(&self, token: &str) -> Result<String> {
-        let url = format!("{}/gateway", self.api_base.trim_end_matches('/'));
+        let url = format!("{}/gateway", self.api_base);
         let response = self
             .client
             .get(&url)
@@ -301,8 +311,8 @@ impl QqbotChannel {
         let mut heartbeat_interval: Option<tokio::time::Interval> = None;
         let mut heartbeat_span = DEFAULT_HEARTBEAT_INTERVAL;
         let mut pending_ack = false;
-        let mut last_heartbeat_sent = now();
-        let hello_deadline = now() + Duration::from_secs(15);
+        let mut last_heartbeat_sent = Instant::now();
+        let hello_deadline = Instant::now() + Duration::from_secs(15);
 
         loop {
             tokio::select! {
@@ -323,7 +333,7 @@ impl QqbotChannel {
                 _ = async {
                     match heartbeat_interval.as_mut() {
                         Some(interval) => interval.tick().await,
-                        None => futures::future::pending::<tokio::time::Instant>().await,
+                        None => futures::future::pending::<Instant>().await,
                     }
                 } => {
                     if pending_ack {
@@ -342,7 +352,7 @@ impl QqbotChannel {
                         return ConnectionOutcome::Reconnect;
                     }
                     pending_ack = true;
-                    last_heartbeat_sent = now();
+                    last_heartbeat_sent = Instant::now();
                 }
                 next = read.next() => {
                     match next {
@@ -371,7 +381,10 @@ impl QqbotChannel {
                             }
                         }
                         Some(Ok(Message::Pong(_))) => {}
-                        Some(Ok(Message::Close(_))) | None => {
+                        Some(Ok(Message::Close(Some(frame)))) => {
+                            return session.on_close(frame.code.into());
+                        }
+                        Some(Ok(Message::Close(None))) | None => {
                             return ConnectionOutcome::Reconnect;
                         }
                         Some(Ok(_)) => {}
@@ -423,7 +436,7 @@ impl QqbotChannel {
                     DEFAULT_HEARTBEAT_INTERVAL
                 };
                 *heartbeat_interval = Some(tokio::time::interval_at(
-                    now() + *heartbeat_span,
+                    Instant::now() + *heartbeat_span,
                     *heartbeat_span,
                 ));
                 *pending_ack = false;
@@ -470,29 +483,27 @@ impl QqbotChannel {
                 if let Some(seq) = value.get("s").and_then(Value::as_i64) {
                     session.last_seq = Some(seq);
                 }
-                let event = value.get("t").and_then(value_to_string).unwrap_or_default();
-                let data = value.get("d").cloned().unwrap_or(Value::Null);
-                match event.as_str() {
-                    "READY" => {
-                        if let Some(session_id) = data.get("session_id").and_then(value_to_string) {
-                            session.session_id = Some(session_id);
+                let event = value["t"].as_str().unwrap_or_default();
+                let data = &value["d"];
+                let chat_type = match event {
+                    "READY" | "RESUMED" => {
+                        if event == "READY"
+                            && let Some(id) = value_to_string(&data["session_id"])
+                        {
+                            session.session_id = Some(id);
                         }
+                        self.reconnecting
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
                         *backoff = RECONNECT_INITIAL;
-                        GatewayOutcome::Stay
+                        return GatewayOutcome::Stay;
                     }
-                    "RESUMED" => {
-                        *backoff = RECONNECT_INITIAL;
-                        GatewayOutcome::Stay
-                    }
-                    "C2C_MESSAGE_CREATE" => match build_c2c_message(&data) {
-                        Some(message) => self.handoff(inbound, shutdown, message, &data).await,
-                        None => GatewayOutcome::Stay,
-                    },
-                    "GROUP_AT_MESSAGE_CREATE" => match build_group_message(&data) {
-                        Some(message) => self.handoff(inbound, shutdown, message, &data).await,
-                        None => GatewayOutcome::Stay,
-                    },
-                    _ => GatewayOutcome::Stay,
+                    "C2C_MESSAGE_CREATE" => ChatType::Dm,
+                    "GROUP_AT_MESSAGE_CREATE" => ChatType::Group,
+                    _ => return GatewayOutcome::Stay,
+                };
+                match build_message(chat_type, data) {
+                    Some(message) => self.handoff(inbound, shutdown, message, data).await,
+                    None => GatewayOutcome::Stay,
                 }
             }
             Some(1) => {
@@ -533,16 +544,20 @@ impl QqbotChannel {
         mut message: InboundMessage,
         data: &Value,
     ) -> GatewayOutcome {
+        if !crate::config::admits(self.allow_from.as_deref(), &message.peer_id) {
+            return GatewayOutcome::Stay;
+        }
         for item in data["attachments"].as_array().into_iter().flatten() {
-            let Some(raw) = item["url"].as_str() else {
-                continue;
-            };
+            let raw = item["url"].as_str().unwrap_or_default();
             let url = if raw.starts_with("//") {
                 format!("https:{raw}")
             } else {
                 raw.into()
             };
             let Ok(url) = reqwest::Url::parse(&url) else {
+                message
+                    .attachments
+                    .push(InboundAttachment::unavailable(&self.client));
                 continue;
             };
             message.attachments.push(InboundAttachment {
@@ -553,7 +568,16 @@ impl QqbotChannel {
                 aes_key: None,
             });
         }
-        if message.text.trim().is_empty() && message.attachments.is_empty() {
+        message.quote = quotation(data, &message.chat, &self.quotes);
+        if let Some(id) = scene_index(data, "msg_idx=")
+            && let Some(summary) = element_summary(data, &message.text)
+        {
+            self.quotes.remember(&message.chat, id, summary);
+        }
+        if message.text.trim().is_empty()
+            && message.attachments.is_empty()
+            && message.quote.is_none()
+        {
             return GatewayOutcome::Stay;
         }
         tokio::select! {
@@ -574,6 +598,7 @@ impl QqbotChannel {
         chat: &ChatKey,
         context: &ReplyContext,
         mut body: Value,
+        summary: String,
     ) -> Result<()> {
         match context {
             ReplyContext::Proactive => {}
@@ -585,7 +610,10 @@ impl QqbotChannel {
                 bail!("qqbot send: outbound message carries a weixin reply context")
             }
         };
-        self.post(chat, "messages", body).await?;
+        let response = self.post(chat, "messages", body).await?;
+        if let Some(index) = response["ext_info"]["ref_idx"].as_str() {
+            self.quotes.remember(chat, index, summary);
+        }
         Ok(())
     }
 
@@ -595,7 +623,7 @@ impl QqbotChannel {
             ChatType::Dm => format!("v2/users/{segment}/{endpoint}"),
             ChatType::Group => format!("v2/groups/{segment}/{endpoint}"),
         };
-        let url = format!("{}/{}", self.api_base.trim_end_matches('/'), path);
+        let url = format!("{}/{}", self.api_base, path);
 
         let mut force_refresh = false;
         loop {
@@ -621,21 +649,36 @@ impl QqbotChannel {
                 .await
                 .context("qqbot REST send response could not be read")?;
             let parsed: Option<Value> = serde_json::from_str(&text).ok();
-            if let Some(error_code) = parsed
+            let code = parsed
                 .as_ref()
-                .and_then(|value| value.get("code"))
+                .and_then(|v| v.get("code"))
                 .and_then(Value::as_i64)
-                .filter(|code| *code != 0)
-            {
-                bail!("qqbot REST send failed with code {error_code}");
-            }
-            if !status.is_success() {
-                bail!("qqbot REST send failed with HTTP {status}");
+                .filter(|c| *c != 0);
+            if !status.is_success() || code.is_some() {
+                let message = match code {
+                    Some(code) => format!("qqbot REST send failed with code {code}"),
+                    None => format!("qqbot REST send failed with HTTP {status}"),
+                };
+                if status.is_success() || matches!(status.as_u16(), 400 | 403 | 415 | 422) {
+                    return Err(Rejected(message).into());
+                }
+                bail!(message);
             }
             return Ok(parsed.unwrap_or(Value::Null));
         }
     }
 }
+
+/// A definite server rejection can be retried as plain text. A disconnected
+/// or timed-out request may already have delivered the original Markdown.
+#[derive(Debug)]
+struct Rejected(String);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Rejected {}
 
 enum GatewayOutcome {
     Stay,
@@ -643,44 +686,72 @@ enum GatewayOutcome {
     Reconnect,
 }
 
-fn build_c2c_message(data: &Value) -> Option<InboundMessage> {
-    let msg_id = data.get("id").and_then(value_to_string)?;
-    let author = data.get("author")?;
-    let peer_id = author.get("user_openid").and_then(value_to_string)?;
-    let text = data
-        .get("content")
-        .and_then(value_to_string)
-        .unwrap_or_default();
-    Some(InboundMessage {
-        attachments: vec![],
-        chat: ChatKey {
-            channel: ChannelKind::Qqbot,
-            chat_type: ChatType::Dm,
-            chat_id: peer_id.clone(),
-        },
-        peer_id,
-        msg_id: msg_id.clone(),
-        text,
-        reply_context: Some(ReplyContext::Qqbot { msg_id, msg_seq: 1 }),
-    })
+fn scene_index<'a>(data: &'a Value, prefix: &str) -> Option<&'a str> {
+    data["message_scene"]["ext"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|entry| entry.strip_prefix(prefix).filter(|v| !v.is_empty()))
 }
 
-fn build_group_message(data: &Value) -> Option<InboundMessage> {
-    let msg_id = data.get("id").and_then(value_to_string)?;
-    let group_openid = data.get("group_openid").and_then(value_to_string)?;
-    let author = data.get("author")?;
-    let peer_id = author.get("member_openid").and_then(value_to_string)?;
-    let content = data
-        .get("content")
-        .and_then(value_to_string)
-        .unwrap_or_default();
-    let text = strip_group_mention(&content).to_string();
+fn element_summary(element: &Value, text: &str) -> Option<String> {
+    if !text.trim().is_empty() {
+        return Some(super::quotes::summary("", text));
+    }
+    let attachment = element["attachments"].as_array()?.first()?;
+    let mime = attachment["content_type"].as_str().unwrap_or_default();
+    let kind = match mime.split('/').next() {
+        Some("image") => "图片",
+        Some("video") => "视频",
+        Some("audio" | "voice") => "语音",
+        _ => "文件",
+    };
+    Some(super::quotes::summary(
+        kind,
+        attachment["filename"].as_str().unwrap_or("attachment"),
+    ))
+}
+
+fn quotation(data: &Value, chat: &ChatKey, cache: &super::quotes::Quotes) -> Option<String> {
+    let id = scene_index(data, "ref_msg_idx=");
+    if data["message_type"].as_i64() != Some(103) && id.is_none() {
+        return None;
+    }
+    let quoted = data["msg_elements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| id.is_none() || v["msg_idx"].as_str().is_none_or(|idx| Some(idx) == id))
+        .find_map(|v| element_summary(v, v["content"].as_str().unwrap_or_default()));
+    Some(
+        quoted
+            .or_else(|| id.and_then(|key| cache.get(chat, key)))
+            .unwrap_or_else(|| super::quotes::MISS.into()),
+    )
+}
+
+fn build_message(chat_type: ChatType, data: &Value) -> Option<InboundMessage> {
+    let msg_id = value_to_string(&data["id"])?;
+    let author = &data["author"];
+    let content = value_to_string(&data["content"]).unwrap_or_default();
+    let (chat_id, peer_id, text) = match chat_type {
+        ChatType::Dm => {
+            let peer = value_to_string(&author["user_openid"])?;
+            (peer.clone(), peer, content)
+        }
+        ChatType::Group => (
+            value_to_string(&data["group_openid"])?,
+            value_to_string(&author["member_openid"])?,
+            strip_group_mention(&content).to_owned(),
+        ),
+    };
     Some(InboundMessage {
+        quote: None,
         attachments: vec![],
         chat: ChatKey {
             channel: ChannelKind::Qqbot,
-            chat_type: ChatType::Group,
-            chat_id: group_openid,
+            chat_type,
+            chat_id,
         },
         peer_id,
         msg_id: msg_id.clone(),
@@ -690,6 +761,19 @@ fn build_group_message(data: &Value) -> Option<InboundMessage> {
 }
 
 impl Channel for QqbotChannel {
+    fn status(&self) -> &'static str {
+        if self.suspended.load(std::sync::atomic::Ordering::Relaxed) {
+            "suspended (gateway)"
+        } else if self.reconnecting.load(std::sync::atomic::Ordering::Relaxed) {
+            "reconnecting (gateway)"
+        } else {
+            "running"
+        }
+    }
+    fn typing_uses_reply(&self, chat: &ChatKey) -> bool {
+        chat.chat_type == ChatType::Dm
+    }
+
     fn send_typing<'a>(
         &'a self,
         chat: &'a ChatKey,
@@ -697,11 +781,11 @@ impl Channel for QqbotChannel {
         active: bool,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let Some(ReplyContext::Qqbot { msg_id, .. }) = context else {
+            let Some(ReplyContext::Qqbot { msg_id, msg_seq }) = context else {
                 return;
             };
             if active && chat.chat_type == ChatType::Dm && !msg_id.trim().is_empty() {
-                let body = json!({"msg_type":6,"msg_id":msg_id,"input_notify":{"input_type":1,"input_second":60}});
+                let body = json!({"msg_type":6,"msg_id":msg_id,"msg_seq":msg_seq,"input_notify":{"input_type":1,"input_second":60}});
                 if let Err(error) = self.post(chat, "messages", body).await {
                     tracing::debug!(%error,"qqbot typing failed");
                 }
@@ -736,7 +820,20 @@ impl Channel for QqbotChannel {
                     _ = shutdown.cancelled() => return Ok(()),
                 } {
                     ConnectionOutcome::Shutdown => return Ok(()),
+                    ConnectionOutcome::NonRetryable(code) => {
+                        self.suspended
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        tracing::error!(
+                            code,
+                            "qqbot gateway forbids both Resume and Identify. Gateway suspended until daemon restart"
+                        );
+                        // Returning early would shut down the other channels too.
+                        shutdown.cancelled().await;
+                        return Ok(());
+                    }
                     ConnectionOutcome::Reconnect => {
+                        self.reconnecting
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         tokio::select! {
                             biased;
                             _ = shutdown.cancelled() => return Ok(()),
@@ -766,12 +863,18 @@ impl Channel for QqbotChannel {
             if self.markdown_mode == QqbotMarkdownMode::Native {
                 let body = json!({"msg_type":2,"markdown":{"content":message.text}});
                 match self
-                    .send_inner(&message.chat, &message.reply_context, body)
+                    .send_inner(
+                        &message.chat,
+                        &message.reply_context,
+                        body,
+                        super::quotes::summary("", &message.text),
+                    )
                     .await
                 {
                     Ok(()) => return Ok(()),
+                    Err(error) if !error.is::<Rejected>() => return Err(error),
                     Err(error) => {
-                        tracing::warn!(%error, "QQ Markdown failed; retrying as plain text")
+                        tracing::warn!(%error, "QQ Markdown rejected, retrying as plain text")
                     }
                 }
                 message.text = crate::format::markdown_to_qq_plain(&message.text);
@@ -780,6 +883,7 @@ impl Channel for QqbotChannel {
                 &message.chat,
                 &message.reply_context,
                 json!({"content":message.text,"msg_type":0}),
+                super::quotes::summary("", &message.text),
             )
             .await
         })
@@ -813,6 +917,15 @@ impl Channel for QqbotChannel {
                 &chat,
                 &context,
                 json!({"msg_type":7,"media":{"file_info":info}}),
+                super::quotes::summary(
+                    match file_type {
+                        1 => "图片",
+                        2 => "视频",
+                        3 => "语音",
+                        _ => "文件",
+                    },
+                    &upload.name,
+                ),
             )
             .await
         })
@@ -852,6 +965,10 @@ pub fn build_with_endpoints(
         client_secret,
     ));
     Ok(Arc::new(QqbotChannel {
+        allow_from: config.allow_from,
+        quotes: Default::default(),
+        suspended: Default::default(),
+        reconnecting: Default::default(),
         markdown_mode: config.markdown_mode,
         client,
         token_manager,
@@ -862,6 +979,46 @@ pub fn build_with_endpoints(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn randomized_qq_quotes_stay_with_the_original_chat_and_body() {
+        let mut cases = crate::test_inputs::Cases(0x5520_13cf);
+        let cache = super::super::quotes::Quotes::default();
+        let chat = ChatKey {
+            channel: ChannelKind::Qqbot,
+            chat_type: ChatType::Dm,
+            chat_id: "me".into(),
+        };
+        let group = ChatKey {
+            chat_type: ChatType::Group,
+            ..chat.clone()
+        };
+        for _ in 0..600 {
+            let id = cases.next().to_string();
+            let value = cases.text(&[
+                "\n/deny ABC",
+                "msg_idx=",
+                "ref_msg_idx=",
+                "/stop",
+                "file.pdf",
+                "MEDIA:",
+            ]);
+            let quoted = super::super::quotes::summary("", &value);
+            cache.remember(&chat, &id, quoted.clone());
+            let mut msg = json!({"id":"body","author":{"user_openid":"me"},"content":"/stop","message_type":103,
+                "message_scene":{"ext":[format!("msg_idx={value}"), format!("ref_msg_idx={id}")]}});
+            assert_eq!(quotation(&msg, &chat, &cache), Some(quoted));
+            assert_eq!(
+                quotation(&msg, &group, &cache).unwrap(),
+                super::super::quotes::MISS
+            );
+            msg["msg_elements"] = json!([{"msg_idx":id,"content":format!("title {value}")}]);
+            let quote = quotation(&msg, &chat, &cache).unwrap();
+            assert!(quote.starts_with("[引用: title") && quote.chars().count() <= 500);
+            assert!(!quote.chars().any(char::is_control));
+            assert_eq!(build_message(ChatType::Dm, &msg).unwrap().text, "/stop");
+        }
+    }
 
     #[test]
     fn expires_in_parses_string_and_integer() {
