@@ -30,6 +30,14 @@ pub trait Channel: Send + Sync {
     fn typing_uses_reply(&self, _chat: &ChatKey) -> bool {
         false
     }
+    /// The observer must never block. Its sender future lives only as long as the prompt.
+    fn tool_progress(
+        &self,
+        _chat: &ChatKey,
+        _base: &mut ReplyContext,
+    ) -> Option<(crate::acp::ToolObserver, BoxFuture<'_, ()>)> {
+        None
+    }
     fn run(
         &self,
         inbound: mpsc::Sender<InboundMessage>,

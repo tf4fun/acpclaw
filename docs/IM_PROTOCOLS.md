@@ -93,6 +93,15 @@ reply limits and client-specific quote fields still need live-account validation
   - Stale session: `ret` or `errcode` is `-14`, OR (`-2` with `errmsg`/`msg` matching `"prepare failed"` or `"unknown error"`). Retry **once** without `context_token`. If still failing, log error and do not infinite-retry.
   - Real rate limit (`-2` with other message): backoff and retry bounded times.
 
+With experimental `tool_progress` enabled, a regular Weixin DM turn has
+a fresh `msg.run_id` shared by progress events and its final reply.
+The iLink plugin 2.4.10 uses type 11 (`tool_call_start_item`) and type 12
+(`tool_call_result_item`). Both contain a category as `tool_name` and a
+turn-local `tool_call_id`. Results include `status` (`completed` or `failed`).
+The outer item carries `create_time_ms` and `is_completed`. These events
+skip retries, context-token cleanup and quote caching. Only the mock endpoint
+has been tested.
+
 ### 1.4 Typing and proactive messages (v0.2)
 
 Use the same authenticated POST headers as `sendmessage`. On a cache miss,

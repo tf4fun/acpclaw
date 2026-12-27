@@ -114,11 +114,22 @@ fn turn_key(chat_id: &str) -> TurnKey {
 }
 
 async fn start_pool(scenario: &Scenario) -> (Arc<dyn WorkerPool>, Arc<dyn StateStore>) {
-    let store = state::open(&scenario.state_dir).await.unwrap();
-    let pool = acpclaw::acp::start(std::slice::from_ref(&scenario.agent), Arc::clone(&store))
+    start_pool_preseeded(scenario, None).await
+}
+
+async fn save_session(store: &Arc<dyn StateStore>, chat: &str, session: &str, model: Option<&str>) {
+    store
+        .save_session(SessionRecord {
+            initial_model: None,
+            preview: None,
+            previous: vec![],
+            empty: false,
+            model: model.map(str::to_owned),
+            key: turn_key(chat),
+            session_id: SessionId::new(session),
+        })
         .await
         .unwrap();
-    (pool, store)
 }
 
 async fn start_pool_preseeded(
@@ -127,15 +138,7 @@ async fn start_pool_preseeded(
 ) -> (Arc<dyn WorkerPool>, Arc<dyn StateStore>) {
     let store = state::open(&scenario.state_dir).await.unwrap();
     if let Some((chat_id, session_id)) = preseed {
-        store
-            .save_session(SessionRecord {
-                empty: false,
-                model: None,
-                key: turn_key(chat_id),
-                session_id: SessionId::new(session_id),
-            })
-            .await
-            .unwrap();
+        save_session(&store, chat_id, session_id, None).await;
     }
     let pool = acpclaw::acp::start(std::slice::from_ref(&scenario.agent), Arc::clone(&store))
         .await
@@ -468,6 +471,7 @@ fn router_allowed(
     let mut settings = Channels::default();
     settings.qqbot.allow_from = owners;
     let config = Config {
+        attachment_wait_secs: 5,
         timezone: None,
         schedules,
         log_level: "info".to_string(),
@@ -476,6 +480,14 @@ fn router_allowed(
         agents: vec![scenario.agent.clone()],
         channels: settings,
     };
+    start_router(config, pool, channels)
+}
+
+fn start_router(
+    config: Config,
+    pool: Arc<dyn WorkerPool>,
+    channels: Vec<Arc<dyn Channel>>,
+) -> RouterHandle {
     let router = router::build(Arc::new(config), pool, channels).unwrap();
     let (tx, rx) = mpsc::channel(128);
     let token = CancellationToken::new();
@@ -494,6 +506,8 @@ async fn finish_router(token: CancellationToken, handle: tokio::task::JoinHandle
 
 #[path = "acp_worker/mcp.rs"]
 mod mcp;
+#[path = "acp_worker/resume.rs"]
+mod resume;
 
 // ---------- tests ----------
 
@@ -550,6 +564,7 @@ async fn shared_fifo_keeps_origins_and_controls_one_session() {
         msg.chat.chat_id = "wx-user".into();
         msg.peer_id = "wx-user".into();
         msg.reply_context = Some(ReplyContext::Weixin {
+            run_id: None,
             context_token: Some("wx-token".into()),
         });
         msg
@@ -588,7 +603,7 @@ async fn shared_fifo_keeps_origins_and_controls_one_session() {
     tx.send(weixin("6", "/new")).await.unwrap();
     wait_captured(&wx, "new session started").await;
     assert_ne!(session_of(&worker_of(&pool), &chat_key("peer-1")), old);
-    assert!(wx.sent.lock().unwrap().iter().all(|msg| msg.chat.chat_id=="wx-user" && matches!(&msg.reply_context,ReplyContext::Weixin{context_token:Some(t)} if t=="wx-token")));
+    assert!(wx.sent.lock().unwrap().iter().all(|msg| msg.chat.chat_id=="wx-user" && matches!(&msg.reply_context,ReplyContext::Weixin{context_token:Some(t),..} if t=="wx-token")));
     assert!(qq.sent.lock().unwrap().iter().any(|msg| msg.chat.chat_id=="peer-1" && msg.text=="echo:queued" && matches!(&msg.reply_context,ReplyContext::Qqbot{msg_id,msg_seq:1} if msg_id=="1")));
     finish_router(token, handle).await;
     pool.shutdown().await.unwrap();
@@ -659,15 +674,7 @@ async fn retired_model_falls_back_once_and_can_be_replaced_in_chat() {
         );
         let (pool, store) = start_pool(&scenario).await;
         let key = turn_key("peer-1");
-        store
-            .save_session(SessionRecord {
-                empty: false,
-                key: key.clone(),
-                session_id: SessionId::new("old"),
-                model: Some("retired-model".into()),
-            })
-            .await
-            .unwrap();
+        save_session(&store, "peer-1", "old", Some("retired-model")).await;
         let channel = CapturingChannel::new();
         let (tx, token, handle) = spawn_router(&scenario, pool.clone(), channel.clone());
         tx.send(inbound("1", first)).await.unwrap();
@@ -719,15 +726,7 @@ async fn retired_model_without_a_selector_uses_agent_default_and_repairs_state()
     let scenario = scenario_with(&[], None, PermissionMode::DenyAll);
     let (pool, store) = start_pool(&scenario).await;
     let key = turn_key("peer-1");
-    store
-        .save_session(SessionRecord {
-            empty: false,
-            key: key.clone(),
-            session_id: SessionId::new("old"),
-            model: Some("retired-model".into()),
-        })
-        .await
-        .unwrap();
+    save_session(&store, "peer-1", "old", Some("retired-model")).await;
     let worker = worker_of(&pool);
     let reply = completed(prompt(&worker, &key.chat, "hello").await.unwrap());
     assert_eq!(reply, "echo:hello");
@@ -1275,60 +1274,74 @@ async fn stop_interrupts_session_setup_without_sending_the_prompt() {
     }
 }
 
+struct PausedStore {
+    store: Arc<dyn StateStore>,
+    before_first_result: bool,
+    paused: CancellationToken,
+    release: CancellationToken,
+}
+impl StateStore for PausedStore {
+    fn session_record(&self, key: &TurnKey) -> Result<Option<SessionRecord>> {
+        self.store.session_record(key)
+    }
+    fn save_session(&self, record: SessionRecord) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if self.before_first_result && !record.empty {
+                self.pause().await;
+            }
+            self.store.save_session(record).await?;
+            if !self.before_first_result {
+                self.pause().await;
+            }
+            Ok(())
+        })
+    }
+    fn credentials(&self) -> Result<Option<state::WeixinCredentials>> {
+        self.store.credentials()
+    }
+    fn save_credentials(&self, value: state::WeixinCredentials) -> BoxFuture<'_, Result<()>> {
+        self.store.save_credentials(value)
+    }
+    fn sync(&self, account_id: &str) -> Result<state::WeixinSync> {
+        self.store.sync(account_id)
+    }
+    fn save_sync(&self, account_id: String, value: state::WeixinSync) -> BoxFuture<'_, Result<()>> {
+        self.store.save_sync(account_id, value)
+    }
+}
+
+impl PausedStore {
+    async fn start(s: &Scenario, before_first_result: bool) -> (Arc<dyn WorkerPool>, Arc<Self>) {
+        let store = Arc::new(Self {
+            store: state::open(&s.state_dir).await.unwrap(),
+            before_first_result,
+            paused: CancellationToken::new(),
+            release: CancellationToken::new(),
+        });
+        let pool = acpclaw::acp::start(std::slice::from_ref(&s.agent), store.clone())
+            .await
+            .unwrap();
+        (pool, store)
+    }
+
+    async fn pause(&self) {
+        self.paused.cancel();
+        self.release.cancelled().await;
+    }
+}
+
 #[tokio::test]
 async fn stop_during_session_save_keeps_memory_pending_for_next_prompt() {
     // Hold the save future just after the durable write, before the
-    // worker has published the new live session.
-    struct PausedStore {
-        store: Arc<dyn StateStore>,
-        saved: CancellationToken,
-        release: CancellationToken,
-    }
-    impl StateStore for PausedStore {
-        fn session_record(&self, key: &TurnKey) -> Result<Option<SessionRecord>> {
-            self.store.session_record(key)
-        }
-        fn save_session(&self, record: SessionRecord) -> BoxFuture<'_, Result<()>> {
-            Box::pin(async move {
-                self.store.save_session(record).await?;
-                self.saved.cancel();
-                self.release.cancelled().await;
-                Ok(())
-            })
-        }
-        fn credentials(&self) -> Result<Option<state::WeixinCredentials>> {
-            self.store.credentials()
-        }
-        fn save_credentials(&self, value: state::WeixinCredentials) -> BoxFuture<'_, Result<()>> {
-            self.store.save_credentials(value)
-        }
-        fn sync(&self, account_id: &str) -> Result<state::WeixinSync> {
-            self.store.sync(account_id)
-        }
-        fn save_sync(
-            &self,
-            account_id: String,
-            value: state::WeixinSync,
-        ) -> BoxFuture<'_, Result<()>> {
-            self.store.save_sync(account_id, value)
-        }
-    }
-
+    // worker can send the first prompt.
     let scenario = scenario_with(&[], None, PermissionMode::DenyAll);
-    let store = Arc::new(PausedStore {
-        store: state::open(&scenario.state_dir).await.unwrap(),
-        saved: CancellationToken::new(),
-        release: CancellationToken::new(),
-    });
-    let pool = acpclaw::acp::start(std::slice::from_ref(&scenario.agent), store.clone())
-        .await
-        .unwrap();
+    let (pool, store) = PausedStore::start(&scenario, false).await;
     let worker = worker_of(&pool);
     let key = turn_key("peer-1");
     let mut turn = worker.prompt(key.chat.clone(), "never-send".into());
     tokio::select! {
         _ = &mut turn => panic!("prompt ended before the session was saved"),
-        () = store.saved.cancelled() => {}
+        () = store.paused.cancelled() => {}
         _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("session save timed out"),
     }
     assert!(worker.cancel(key.chat.clone()).await.unwrap());
@@ -1516,7 +1529,7 @@ async fn permission_ask_private_round_trip() {
                     0 => wrong.peer_id = "peer-2".into(),
                     1 => wrong.chat.chat_type = ChatType::Group,
                     2 => wrong.chat.chat_id = "other".into(),
-                    _ => wrong.text.push_str(" extra"),
+                    _ => wrong.text.push('0'),
                 }
                 tx.send(wrong).await.unwrap();
             }
@@ -1781,38 +1794,27 @@ async fn model_setting_is_applied_once_and_unsupported_model_errors() {
     assert!(log.contains("\"mock-model-1\""), "{log}");
     pool.shutdown().await.unwrap();
 
-    // Configured model is not among the advertised choices: explicit error.
-    let scenario = scenario_with(
-        &[("MOCK_ACP_ADVERTISE_MODEL", "1")],
-        Some("nope-model"),
-        PermissionMode::AutoApprove,
-    );
-    let (pool, _store) = start_pool(&scenario).await;
-    let worker = worker_of(&pool);
-    let chat = chat_key("chat-1");
-    wait_ready_pid(&worker, &chat).await;
-    let error = match prompt(&worker, &chat, "hello").await {
-        Err(error) => error,
-        Ok(_) => panic!("unsupported model prompt should fail"),
-    };
-    let message = format!("{error:#}");
-    assert!(message.contains("model"), "{message}");
-    assert!(message.contains("nope-model"), "{message}");
-    pool.shutdown().await.unwrap();
-
-    // No model option advertised at all: also an explicit error.
-    let scenario = scenario_with(&[], Some("mock-model-1"), PermissionMode::AutoApprove);
-    let (pool, _store) = start_pool(&scenario).await;
-    let worker = worker_of(&pool);
-    let chat = chat_key("chat-1");
-    wait_ready_pid(&worker, &chat).await;
-    let error = match prompt(&worker, &chat, "hello").await {
-        Err(error) => error,
-        Ok(_) => panic!("unsupported model prompt should fail"),
-    };
-    let message = format!("{error:#}");
-    assert!(message.contains("model"), "{message}");
-    pool.shutdown().await.unwrap();
+    // A missing choice and an agent without a selector are both errors.
+    for (offer, model) in [("1", "nope-model"), ("0", "mock-model-1")] {
+        let scenario = scenario_with(
+            &[("MOCK_ACP_ADVERTISE_MODEL", offer)],
+            Some(model),
+            PermissionMode::AutoApprove,
+        );
+        let (pool, _) = start_pool(&scenario).await;
+        let worker = worker_of(&pool);
+        let chat = chat_key("chat-1");
+        wait_ready_pid(&worker, &chat).await;
+        let Err(error) = prompt(&worker, &chat, "hello").await else {
+            panic!("unsupported model prompt should fail")
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("model") && message.contains(model),
+            "{message}"
+        );
+        pool.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1901,6 +1903,7 @@ async fn incomplete_turn_preserves_partial_text_and_explains_why_it_stopped() {
     let (tx, stop, task) = spawn_router(&s, pool.clone(), qq.clone());
     for text in ["max_tokens", "max_turn_requests", "refusal", "after"] {
         tx.send(inbound(text, text)).await.unwrap();
+        wait_captured(&qq, text).await;
     }
     wait_captured(&qq, "echo:after").await;
     for (i, reason) in ["max_tokens", "max_turn_requests", "refusal"]
@@ -1958,6 +1961,7 @@ async fn partial_turn_replaces_an_older_failed_reply_and_can_be_recovered_withou
     for (id, text) in [("1", "earlier"), ("2", "limit-media")] {
         channel.fail_next.store(true, Ordering::SeqCst);
         tx.send(inbound(id, text)).await.unwrap();
+        wait_log_contains(&s.log, &format!("{text}\"")).await;
         let barrier = format!("barrier-{id}");
         tx.send(inbound(&barrier, &barrier)).await.unwrap();
         wait_captured(&channel, &format!("echo:{barrier}")).await;
@@ -2025,10 +2029,14 @@ async fn agent_initiated_cancellation_and_empty_turn_do_not_silently_disappear()
     let (pool, _) = start_pool(&s).await;
     let qq = CapturingChannel::new();
     let (tx, stop, task) = spawn_router(&s, pool.clone(), qq.clone());
-    for text in ["agent-cancelled", "agent-empty", "after"] {
+    for (text, reply) in [
+        ("agent-cancelled", "cancelled"),
+        ("agent-empty", "未返回文本"),
+        ("after", "echo:after"),
+    ] {
         tx.send(inbound(text, text)).await.unwrap();
+        wait_captured(&qq, reply).await;
     }
-    wait_captured(&qq, "echo:after").await;
     assert_eq!(qq.texts().len(), 3, "{:?}", qq.texts());
     assert!(qq.texts()[0].contains("cancelled"));
     assert!(qq.texts()[1].contains("未返回文本"));
@@ -2038,67 +2046,37 @@ async fn agent_initiated_cancellation_and_empty_turn_do_not_silently_disappear()
 
 #[tokio::test]
 async fn rejected_or_unsupported_load_falls_back_to_new_session() {
-    // Rejected load: advertised but erroring -> session/new fallback.
-    let scenario = scenario_with(
-        &[("MOCK_ACP_LOAD_REJECT", "1")],
-        None,
-        PermissionMode::AutoApprove,
-    );
-    let (pool, store) = start_pool_preseeded(&scenario, Some(("chat-1", "sess-old-123"))).await;
-    let worker = worker_of(&pool);
-    let chat = chat_key("chat-1");
-    wait_ready_pid(&worker, &chat).await;
-
-    assert_eq!(
-        completed(prompt(&worker, &chat, "hello").await.unwrap()),
-        "echo:hello"
-    );
-    let log = read_log(&scenario.log);
-    let load_pos = log.find("\"session/load\"").expect("load attempted");
-    let new_pos = log.find("\"session/new\"").expect("new fallback");
-    assert!(load_pos < new_pos, "{log}");
-    assert_eq!(log.matches("<memory_context>").count(), 1);
-    let session = session_of(&worker, &chat);
-    assert_ne!(session, "sess-old-123");
-    assert_eq!(
-        store
-            .session(&turn_key("chat-1"))
-            .unwrap()
-            .unwrap()
-            .to_string(),
-        session
-    );
-    pool.shutdown().await.unwrap();
-
-    // Unsupported load: never attempted, straight to session/new.
-    let scenario = scenario_with(
-        &[("MOCK_ACP_LOAD_SUPPORTED", "0")],
-        None,
-        PermissionMode::AutoApprove,
-    );
-    let (pool, store) = start_pool_preseeded(&scenario, Some(("chat-1", "sess-old-456"))).await;
-    let worker = worker_of(&pool);
-    let chat = chat_key("chat-1");
-    wait_ready_pid(&worker, &chat).await;
-
-    assert_eq!(
-        completed(prompt(&worker, &chat, "hello").await.unwrap()),
-        "echo:hello"
-    );
-    let log = read_log(&scenario.log);
-    assert!(!log.contains("\"session/load\""), "{log}");
-    assert!(log.contains("\"session/new\""), "{log}");
-    let session = session_of(&worker, &chat);
-    assert_ne!(session, "sess-old-456");
-    assert_eq!(
-        store
-            .session(&turn_key("chat-1"))
-            .unwrap()
-            .unwrap()
-            .to_string(),
-        session
-    );
-    pool.shutdown().await.unwrap();
+    for (env, attempted) in [
+        (("MOCK_ACP_LOAD_REJECT", "1"), true),
+        (("MOCK_ACP_LOAD_SUPPORTED", "0"), false),
+    ] {
+        let scenario = scenario_with(&[env], None, PermissionMode::AutoApprove);
+        let (pool, store) = start_pool_preseeded(&scenario, Some(("chat-1", "sess-old"))).await;
+        let worker = worker_of(&pool);
+        let chat = chat_key("chat-1");
+        wait_ready_pid(&worker, &chat).await;
+        assert_eq!(
+            completed(prompt(&worker, &chat, "hello").await.unwrap()),
+            "echo:hello"
+        );
+        let log = read_log(&scenario.log);
+        let new = log.find("\"session/new\"").expect("new session");
+        let load = log.find("\"session/load\"");
+        assert_eq!(load.is_some(), attempted, "{log}");
+        assert!(load.is_none_or(|pos| pos < new), "{log}");
+        assert_eq!(log.matches("<memory_context>").count(), 1);
+        let id = session_of(&worker, &chat);
+        assert_ne!(id, "sess-old");
+        assert_eq!(
+            store
+                .session(&turn_key("chat-1"))
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            id
+        );
+        pool.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2361,15 +2339,7 @@ async fn scheduled_delivery_never_consumes_chat_notices_or_repeats_storage_warni
     let s = scenario_with(&[], None, PermissionMode::AutoApprove);
     fs::write(s.home.join("conversations"), "blocked").unwrap();
     let (pool, store) = start_pool(&s).await;
-    store
-        .save_session(SessionRecord {
-            empty: false,
-            key: turn_key("peer-1"),
-            session_id: SessionId::new("old"),
-            model: Some("retired-model".into()),
-        })
-        .await
-        .unwrap();
+    save_session(&store, "peer-1", "old", Some("retired-model")).await;
     let channel = CapturingChannel::new();
     let (tx, stop, task) = router_with(
         &s,
@@ -2382,6 +2352,7 @@ async fn scheduled_delivery_never_consumes_chat_notices_or_repeats_storage_warni
     tx.send(inbound("1", "/status")).await.unwrap();
     wait_captured(&channel, "waiting:").await;
     tx.send(inbound("2", "first")).await.unwrap();
+    wait_captured(&channel, "echo:first").await;
     tx.send(inbound("3", "second")).await.unwrap();
     wait_captured(&channel, "echo:second").await;
     let sent = channel.texts();
@@ -2404,15 +2375,7 @@ async fn scheduled_delivery_never_consumes_chat_notices_or_repeats_storage_warni
 async fn scheduled_silence_keeps_transcript_and_fallback_for_next_chat() {
     let scenario = scenario_with(&[], None, PermissionMode::AutoApprove);
     let (pool, store) = start_pool(&scenario).await;
-    store
-        .save_session(SessionRecord {
-            empty: false,
-            key: turn_key("peer-1"),
-            session_id: SessionId::new("old"),
-            model: Some("retired-model".into()),
-        })
-        .await
-        .unwrap();
+    save_session(&store, "peer-1", "old", Some("retired-model")).await;
     let channel = CapturingChannel::new();
     let (tx, token, handle) = router_with(
         &scenario,
@@ -2848,6 +2811,74 @@ async fn memory_save_after_reload_times_out_then_new_still_proceeds() {
 mod support;
 
 #[tokio::test]
+async fn batched_images_quotes_and_download_errors_share_one_prompt_and_transcript() {
+    let s = scenario_with(&[("MOCK_IMAGE", "1")], None, PermissionMode::DenyAll);
+    let (pool, _) = start_pool(&s).await;
+    let channel = CapturingChannel::new();
+    let (tx, stop, handle) = spawn_router(&s, pool.clone(), channel.clone());
+    let http = support::Http::bind().await;
+    let mut msg = inbound("a", "");
+    msg.quote = Some("photo quote".into());
+    msg.attachments.push(acpclaw::types::InboundAttachment {
+        filename: "photo.png".into(),
+        content_type: Some("image/png".into()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        url: format!("{}/img", http.url).parse().unwrap(),
+        aes_key: None,
+    });
+    let mut question = inbound("b", "what is this?");
+    question.quote = Some("question quote".into());
+    question.attachments = msg.attachments.clone();
+    question.attachments[0].url = "about:invalid".parse().unwrap();
+    tx.send(msg).await.unwrap();
+    tx.send(question).await.unwrap();
+    support::bounded(async {
+        http.expect("GET /img")
+            .await
+            .raw(200, "Content-Type: image/png", b"abc")
+            .await;
+        wait_captured(&channel, "what is this?").await;
+    })
+    .await;
+    let log = read_log(&s.log);
+    assert_eq!(log.matches("\"session/prompt\"").count(), 1);
+    let request = log
+        .lines()
+        .find(|s| s.contains("\"session/prompt\""))
+        .unwrap();
+    let req: serde_json::Value =
+        serde_json::from_str(request.strip_prefix("RECV ").unwrap()).unwrap();
+    assert_eq!(req["params"]["prompt"][1]["data"], "YWJj");
+    let history = transcripts(&s.home);
+    for text in [
+        req["params"]["prompt"][0]["text"].as_str().unwrap(),
+        &history,
+    ] {
+        let positions = [
+            "photo quote",
+            "[Attachment saved:",
+            "question quote",
+            "what is this?",
+            "[Attachment could not be saved]",
+        ]
+        .map(|part| text.find(part).unwrap());
+        assert!(positions.is_sorted(), "{text}");
+    }
+    assert!(channel.joined().contains("1 个附件未保存"));
+    assert!(
+        matches!(&channel.sent.lock().unwrap()[0].reply_context, ReplyContext::Qqbot{msg_id,..} if msg_id=="b")
+    );
+    resume::answer(&tx, &channel, "/new").await;
+    let list = resume::answer(&tx, &channel, "/resume").await;
+    assert!(
+        list.contains("what is this?") && !list.contains("quote"),
+        "{list}"
+    );
+    finish_router(stop, handle).await;
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn prompt_images_require_capability_keep_paths_and_limit_size_and_count() {
     for image in ["1", "0"] {
         let s = scenario_with(&[("MOCK_IMAGE", image)], None, PermissionMode::DenyAll);
@@ -2927,7 +2958,7 @@ async fn status_reports_current_plan_and_usage_without_crossing_shared_chats() {
         "turn: ",
         "channels: qqbot: running",
         "plan: 2/3 current step",
-        "usage: 321/4096",
+        "usage: 321/4096 tokens (0.00666 USD)",
     ] {
         assert!(status.contains(part), "{status}");
     }
@@ -2962,7 +2993,17 @@ async fn status_reports_current_plan_and_usage_without_crossing_shared_chats() {
 
 #[tokio::test]
 async fn stop_during_attachment_download_releases_queue_and_never_starts_prompt() {
-    let s = scenario_with(&[], None, PermissionMode::DenyAll);
+    stop_download(SessionScope::PerChat).await;
+}
+
+#[tokio::test]
+async fn shared_stop_cancels_an_active_download_from_another_chat() {
+    stop_download(SessionScope::Shared).await;
+}
+
+async fn stop_download(scope: SessionScope) {
+    let mut s = scenario_with(&[], None, PermissionMode::DenyAll);
+    s.agent.session_scope = scope;
     let (pool, _) = start_pool(&s).await;
     let channel = CapturingChannel::new();
     let (tx, stop, handle) = spawn_router(&s, pool.clone(), channel.clone());
@@ -2978,7 +3019,12 @@ async fn stop_during_attachment_download_releases_queue_and_never_starts_prompt(
     tx.send(msg).await.unwrap();
     let stalled = support::bounded(http.expect("GET /slow")).await;
     tx.send(inbound("2", "after-download")).await.unwrap();
-    tx.send(inbound("3", "/stop")).await.unwrap();
+    let mut cancel = inbound("3", "/stop");
+    if scope == SessionScope::Shared {
+        cancel.chat = chat_key("other");
+        cancel.peer_id = "other".into();
+    }
+    tx.send(cancel).await.unwrap();
     tokio::select! {
         ()=wait_captured(&channel,"nothing to cancel")=>panic!("download was not cancellable"),
         ()=wait_captured(&channel,"cancelled current turn")=>{}
@@ -3018,4 +3064,430 @@ async fn attachment_writes_refuse_changed_workspace_symlinks() {
     .await;
     assert!(result.is_err());
     assert!(!redirected.join(".inbox").exists());
+}
+
+#[tokio::test]
+async fn model_default_and_reset_remove_saved_override_without_replacing_the_chat() {
+    for (configured, selected, expected, command) in [
+        (None, "mock-model-1", "default-model", "/model default"),
+        (
+            Some("mock-model-1"),
+            "default-model",
+            "mock-model-1",
+            "/model reset",
+        ),
+    ] {
+        let s = scenario_with(
+            &[
+                ("MOCK_ACP_ADVERTISE_MODEL", "1"),
+                ("MOCK_ACP_RESTORE_MODEL", "1"),
+            ],
+            configured,
+            PermissionMode::DenyAll,
+        );
+        let (pool, store) = start_pool(&s).await;
+        let key = chat_key("peer-1");
+        let worker = worker_of(&pool);
+        assert_eq!(
+            worker
+                .model(key.clone(), Some(selected.into()))
+                .await
+                .unwrap()
+                .current,
+            selected
+        );
+        let id = session_of(&worker, &key);
+        assert_eq!(
+            store
+                .session_record(&turn_key("peer-1"))
+                .unwrap()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some(selected)
+        );
+        pool.shutdown().await.unwrap();
+        let (pool, store) = start_pool(&s).await;
+        let ch = CapturingChannel::new();
+        let (tx, stop, handle) = spawn_router(&s, pool.clone(), ch.clone());
+        for (i, cmd) in [command, "/models", "after"].iter().enumerate() {
+            tx.send(inbound(&i.to_string(), cmd)).await.unwrap();
+        }
+        wait_captured(&ch, "echo:after").await;
+        assert!(ch.texts()[0].contains(expected), "{:?}", ch.texts());
+        assert!(ch.texts()[1].contains(&format!("current model: {expected}")));
+        let record = store.session_record(&turn_key("peer-1")).unwrap().unwrap();
+        assert_eq!(record.session_id.to_string(), id);
+        assert_eq!(record.model, None);
+        assert_eq!(read_log(&s.log).matches("\"session/new\"").count(), 1);
+        finish_router(stop, handle).await;
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn model_default_recovers_legacy_override_when_load_keeps_the_selection() {
+    let s = scenario_with(
+        &[
+            ("MOCK_ACP_ADVERTISE_MODEL", "1"),
+            ("MOCK_ACP_RESTORE_MODEL", "1"),
+        ],
+        None,
+        PermissionMode::DenyAll,
+    );
+    let (pool, store) = start_pool_preseeded(&s, Some(("peer-1", "saved"))).await;
+    let key = turn_key("peer-1");
+    let mut record = store.session_record(&key).unwrap().unwrap();
+    record.model = Some("mock-model-1".into());
+    store.save_session(record).await.unwrap();
+    let info = worker_of(&pool)
+        .model(chat_key("peer-1"), Some("default".into()))
+        .await
+        .unwrap();
+    assert_eq!(info.current, "default-model");
+    let record = store.session_record(&key).unwrap().unwrap();
+    assert_eq!(record.session_id.to_string(), "saved");
+    assert_eq!(record.model, None);
+    assert!(!read_log(&s.log).contains("\"session/prompt\""));
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn openclaw_approval_requires_exact_code_once_and_refuses_persistent_grants() {
+    let s = scenario_with(&[], None, PermissionMode::Ask);
+    let (pool, _) = start_pool(&s).await;
+    let ch = CapturingChannel::new();
+    let (tx, stop, handle) = router_allowed(
+        &s,
+        pool.clone(),
+        vec![ch.clone()],
+        vec![],
+        Some(vec!["peer-1".into(), "peer-2".into()]),
+    );
+    for (i, decision, outcome) in [(1, "deny", "reject_once"), (2, "allow-once", "allow_once")] {
+        let prompt = format!("perm-open-{i}");
+        let before = ch.texts().len();
+        tx.send(inbound(&prompt, &prompt)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ch.texts().len() == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let notice = ch.texts().pop().unwrap();
+        let code = notice
+            .lines()
+            .find_map(|line| line.strip_prefix("/approve "))
+            .unwrap();
+        if i == 1 {
+            for (n, attempt) in [
+                "/approve",
+                "/deny",
+                "/approve session",
+                "/approve always",
+                "/approve allow-always",
+                "/approve $code allow-always",
+                "/approve $code always",
+                "/approve $code session",
+                "/approve $code allow-once extra",
+                "/approve $code\nallow-once",
+                "/approve $code yes",
+                "/approve not-a-code yes",
+            ]
+            .iter()
+            .enumerate()
+            {
+                tx.send(inbound(&n.to_string(), &attempt.replace("$code", code)))
+                    .await
+                    .unwrap();
+            }
+            for n in 0..3 {
+                let mut wrong =
+                    inbound(&format!("wrong{n}"), &format!("/approve {code} allow-once"));
+                match n {
+                    0 => wrong.peer_id = "peer-2".into(),
+                    1 => wrong.chat.chat_type = ChatType::Group,
+                    _ => wrong.chat.chat_id = "other".into(),
+                }
+                tx.send(wrong).await.unwrap();
+            }
+            tx.send(inbound("status", "/status")).await.unwrap();
+            wait_captured(&ch, "waiting:").await;
+            let replies = ch.texts();
+            let usage: Vec<_> = replies.iter().filter(|s| s.contains("用法")).collect();
+            assert_eq!(usage.len(), 6, "{replies:?}");
+            assert!(usage.iter().all(|s| *s == usage[0] && !s.contains(code)));
+            assert_eq!(ch.joined().matches("不提供永久授权").count(), 6);
+            assert!(!read_log(&s.log).contains("PERM-OUTCOME"));
+        }
+        tx.send(inbound(
+            &format!("answer{i}"),
+            &format!("/approve {code} {decision}"),
+        ))
+        .await
+        .unwrap();
+        wait_captured(&ch, &format!("perm:{outcome};echo:{prompt}")).await;
+    }
+    assert_eq!(read_log(&s.log).matches("PERM-OUTCOME").count(), 2);
+    finish_router(stop, handle).await;
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_literal_default_wins_when_advertised_but_reset_always_removes_override() {
+    let s = scenario_with(
+        &[
+            ("MOCK_ACP_ADVERTISE_MODEL", "1"),
+            ("MOCK_ACP_LITERAL_DEFAULT", "1"),
+        ],
+        Some("opus"),
+        PermissionMode::DenyAll,
+    );
+    let (pool, store) = start_pool(&s).await;
+    let ch = CapturingChannel::new();
+    let (tx, stop, task) = spawn_router(&s, pool.clone(), ch.clone());
+    tx.send(inbound("1", "/model default")).await.unwrap();
+    tx.send(inbound("2", "selected")).await.unwrap();
+    wait_captured(&ch, "echo:selected").await;
+    let selected = || {
+        store
+            .session_record(&turn_key("peer-1"))
+            .unwrap()
+            .unwrap()
+            .model
+    };
+    assert_eq!(selected().as_deref(), Some("default"), "{:?}", ch.texts());
+    assert_eq!(ch.texts()[0], "model set to default");
+    tx.send(inbound("3", "/model reset")).await.unwrap();
+    tx.send(inbound("4", "reset-done")).await.unwrap();
+    wait_captured(&ch, "echo:reset-done").await;
+    assert_eq!(selected(), None);
+    assert_eq!(ch.texts()[2], "model set to opus");
+    finish_router(stop, task).await;
+    pool.shutdown().await.unwrap();
+}
+
+mod weixin_progress {
+    use super::*;
+    use serde_json::{Value, json};
+    use support::{Http, Request, bounded};
+
+    async fn start(
+        s: &Scenario,
+        enabled: bool,
+        scheduled: bool,
+    ) -> (Http, Arc<dyn WorkerPool>, RouterHandle) {
+        let http = Http::bind().await;
+        let mut cfg: Config = toml::from_str(&format!(
+            r#"
+            agents = []
+            default_agent = "{AGENT}"
+            [channels.weixin]
+            enabled = true
+            base_url = "{}"
+            token = "test-only"
+            account_id = "test-bot"
+            {}
+        "#,
+            http.url,
+            if enabled { "tool_progress = true" } else { "" }
+        ))
+        .unwrap();
+        let (pool, store) = start_pool(s).await;
+        cfg.state_dir = s.state_dir.clone();
+        cfg.agents.push(s.agent.clone());
+        if scheduled {
+            let mut job = unattended_job("wx-progress", "");
+            job.deliver.channel = ChannelKind::Weixin;
+            cfg.schedules.push(job);
+        }
+        let channel = acpclaw::channels::weixin::build(cfg.channels.weixin.clone(), store).unwrap();
+        let handle = start_router(cfg, pool.clone(), vec![channel]);
+        (http, pool, handle)
+    }
+
+    fn message(id: &str, text: &str) -> InboundMessage {
+        let mut msg = inbound(id, text);
+        msg.chat.channel = ChannelKind::Weixin;
+        msg.reply_context = Some(ReplyContext::Weixin {
+            run_id: None,
+            context_token: Some("reply-context".into()),
+        });
+        msg
+    }
+
+    async fn next(http: &Http) -> Request {
+        bounded(async {
+            loop {
+                let r = http.accept().await;
+                match r.target.as_str() {
+                    "POST /ilink/bot/getconfig" => {
+                        r.reply(200, json!({"ret":0,"typing_ticket":"ticket"}))
+                            .await
+                    }
+                    "POST /ilink/bot/sendtyping" => r.reply(200, json!({"ret":0})).await,
+                    "POST /ilink/bot/sendmessage" => return r,
+                    _ => panic!("unexpected {}", r.target),
+                }
+            }
+        })
+        .await
+    }
+
+    fn check_final(r: &Request, run: &Value) {
+        let msg = &r.body["msg"];
+        assert_eq!(&msg["run_id"], run);
+        assert_eq!(
+            msg["item_list"],
+            json!([{"type":1,"text_item":{"text":"final answer"}}])
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_categories_use_fresh_run_and_call_ids_with_results() {
+        let s = scenario_with(&[], None, PermissionMode::DenyAll);
+        let (http, pool, (tx, stop, task)) = start(&s, true, false).await;
+        tx.send(message("1", "wx-progress-wait")).await.unwrap();
+        let mut run = Value::Null;
+        let mut ids = Vec::new();
+        for (i, category) in ["读取", "执行", "搜索"].iter().enumerate() {
+            for done in [false, true] {
+                let req = next(&http).await;
+                let msg = &req.body["msg"];
+                assert!(!msg.to_string().contains("PRIVATE"));
+                assert_eq!(msg["to_user_id"], "peer-1");
+                assert_eq!(msg["context_token"], "reply-context");
+                if run.is_null() {
+                    run = msg["run_id"].clone();
+                }
+                uuid::Uuid::parse_str(run.as_str().unwrap()).unwrap();
+                assert_eq!(msg["run_id"], run);
+                let item = &msg["item_list"][0];
+                let time = item["create_time_ms"].as_u64().unwrap();
+                let event = if done {
+                    "tool_call_result_item"
+                } else {
+                    "tool_call_start_item"
+                };
+                let id = &item[event]["tool_call_id"];
+                assert!(!id.as_str().unwrap().is_empty());
+                if !done {
+                    assert!(!ids.contains(id));
+                    ids.push(id.clone());
+                }
+                let mut payload = json!({"tool_name":category,"tool_call_id":ids[i]});
+                if done {
+                    payload["status"] = json!(if i == 1 { "failed" } else { "completed" });
+                }
+                assert_eq!(
+                    msg["item_list"],
+                    json!([{"type":if done {12}else{11},"is_completed":done,"create_time_ms":time,(event):payload}])
+                );
+                req.reply(200, json!({"ret":0})).await;
+            }
+        }
+        fs::write(s.home.join("release-progress"), "").unwrap();
+        let req = next(&http).await;
+        check_final(&req, &run);
+        req.reply(200, json!({"ret":0})).await;
+        tx.send(message("2", "wx-text")).await.unwrap();
+        let req = next(&http).await;
+        assert_ne!(req.body["msg"]["run_id"], run);
+        assert_eq!(
+            req.body["msg"]["item_list"][0]["text_item"]["text"],
+            "echo:wx-text"
+        );
+        req.reply(200, json!({"ret":0})).await;
+        finish_router(stop, task).await;
+        pool.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_or_rejected_progress_never_holds_up_or_follows_the_answer() {
+        for stalled in [true, false] {
+            let s = scenario_with(&[], None, PermissionMode::DenyAll);
+            let (http, pool, (tx, stop, task)) = start(&s, true, false).await;
+            tx.send(message("1", "wx-progress-wait")).await.unwrap();
+            let progress = next(&http).await;
+            let run = progress.body["msg"]["run_id"].clone();
+            assert_eq!(progress.body["msg"]["item_list"][0]["type"], 11);
+            let held = if stalled {
+                Some(progress)
+            } else {
+                progress.reply(200, json!({"ret":-2})).await;
+                None
+            };
+            fs::write(s.home.join("release-progress"), "").unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(1), next(&http))
+                .await
+                .unwrap();
+            check_final(&reply, &run);
+            reply.reply(200, json!({"ret":0})).await;
+            drop(held);
+            tx.send(message("2", "wx-text")).await.unwrap();
+            let reply = next(&http).await;
+            assert_eq!(
+                reply.body["msg"]["item_list"][0]["text_item"]["text"],
+                "echo:wx-text"
+            );
+            reply.reply(200, json!({"ret":0})).await;
+            finish_router(stop, task).await;
+            pool.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_discards_queued_progress_during_cancel_grace() {
+        let s = scenario_with(&[], None, PermissionMode::DenyAll);
+        let (http, pool, (tx, stop, task)) = start(&s, true, false).await;
+        tx.send(message("1", "wx-progress-wait")).await.unwrap();
+        let held = next(&http).await;
+        assert_eq!(held.body["msg"]["item_list"][0]["type"], 11);
+        tx.send(message("2", "/stop")).await.unwrap();
+        let ack = next(&http).await;
+        assert_eq!(
+            ack.body["msg"]["item_list"][0]["text_item"]["text"],
+            "cancelled current turn"
+        );
+        ack.reply(200, json!({"ret":0})).await;
+        held.reply(200, json!({"ret":0})).await;
+        // The worker is still waiting for the agent to acknowledge session/cancel.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), next(&http))
+                .await
+                .is_err()
+        );
+        fs::write(s.home.join("release-progress"), "").unwrap();
+        tx.send(message("3", "wx-text")).await.unwrap();
+        let req = next(&http).await;
+        assert_eq!(
+            req.body["msg"]["item_list"][0]["text_item"]["text"],
+            "echo:wx-text"
+        );
+        req.reply(200, json!({"ret":0})).await;
+        finish_router(stop, task).await;
+        pool.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_group_and_scheduled_turns_never_send_tool_items() {
+        for (enabled, scheduled) in [(false, false), (true, false), (true, true)] {
+            let s = scenario_with(&[], None, PermissionMode::DenyAll);
+            let (http, pool, (tx, stop, task)) = start(&s, enabled, scheduled).await;
+            if !scheduled {
+                let mut msg = message("1", "wx-progress");
+                if enabled {
+                    msg.chat.chat_type = ChatType::Group;
+                }
+                tx.send(msg).await.unwrap();
+            }
+            let r = next(&http).await;
+            check_final(&r, &Value::Null);
+            assert!(r.body["msg"].get("run_id").is_none());
+            r.reply(200, json!({"ret":0})).await;
+            finish_router(stop, task).await;
+            pool.shutdown().await.unwrap();
+        }
+    }
 }

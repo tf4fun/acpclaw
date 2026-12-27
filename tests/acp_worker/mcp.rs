@@ -304,6 +304,7 @@ async fn send_file_validates_workspace_and_shares_reply_sequence() {
         tx.send(inbound(&i.to_string(), &format!("mcp {params}")))
             .await
             .unwrap();
+        wait_log_count(&s.log, "MCP-RESPONSE ", i + 1).await;
     }
     wait_captured(&ch, "mcp-success").await;
     let messages = ch.texts();
@@ -337,6 +338,7 @@ async fn message_and_prompt_share_store_claim_and_silent_delivery() {
         tx.send(inbound(&n.to_string(), &format!("mcp {params}")))
             .await
             .unwrap();
+        wait_log_count(&s.log, "MCP-RESPONSE ", n + 1).await;
     }
     wait_captured(&ch, "echo:brief").await;
     wait_log_contains(&s.log, "[Scheduled run]").await;
@@ -549,4 +551,36 @@ async fn forced_restart_expires_mcp_and_reports_another_chats_interrupted_task()
     let state: Value =
         serde_json::from_slice(&fs::read(s.state_dir.join("reminders.json")).unwrap()).unwrap();
     assert_eq!(state["items"][0]["failed"], true);
+}
+
+#[tokio::test]
+async fn resume_replaces_mcp_token_and_can_use_the_new_lease() {
+    use super::resume::answer;
+    let s = scenario_with(&[], None, PermissionMode::AutoApprove);
+    let cfg = config(&s, SessionScope::PerChat, &["peer-1"]);
+    let (pool, ch, (tx, stop, handle)) = start(&s, cfg).await;
+    assert_eq!(answer(&tx, &ch, "first").await, "echo:first");
+    assert!(
+        answer(&tx, &ch, "/new")
+            .await
+            .contains("new session started")
+    );
+    assert!(answer(&tx, &ch, "/resume 1").await.contains("已恢复"));
+    let leases = tokens(&s);
+    assert_eq!(leases.len(), 3);
+    for old in &leases[..2] {
+        assert!(rpc(&s, old, "ping", json!({})).await["error"].is_object());
+    }
+    assert!(rpc(&s, &leases[2], "ping", json!({})).await["result"].is_object());
+    assert_eq!(
+        answer(
+            &tx,
+            &ch,
+            r#"mcp {"name":"schedule","arguments":{"action":"list"}}"#
+        )
+        .await,
+        "mcp-success"
+    );
+    finish_router(stop, handle).await;
+    pool.shutdown().await.unwrap();
 }

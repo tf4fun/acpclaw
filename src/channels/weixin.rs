@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use agent_client_protocol::schema::v1::{ToolCallId, ToolCallStatus, ToolKind};
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures::future::BoxFuture;
@@ -111,6 +112,12 @@ fn code_and_message(body: &Value) -> (Option<i64>, String) {
         .collect::<Vec<_>>()
         .join(" ");
     (code, message)
+}
+
+fn send_accepted(body: &Value) -> bool {
+    ["ret", "errcode"]
+        .iter()
+        .all(|k| body.get(*k).is_none_or(|v| v == 0))
 }
 
 fn is_stale_session(code: Option<i64>, message: &str) -> bool {
@@ -420,6 +427,7 @@ struct WeixinChannel {
     retrying: AtomicBool,
     sync_dirty: AtomicBool,
     markdown_mode: WeixinMarkdownMode,
+    tool_progress: bool,
     tickets: Mutex<std::collections::VecDeque<(String, String)>>,
     client: reqwest::Client,
     base_url: String,
@@ -594,6 +602,7 @@ impl WeixinChannel {
                 let token = match context {
                     Some(ReplyContext::Weixin {
                         context_token: Some(token),
+                        ..
                     }) => Some(token.clone()),
                     _ => self.sync.lock().await.context_tokens.get(peer).cloned(),
                 };
@@ -652,6 +661,7 @@ impl WeixinChannel {
         item: &Value,
         context_token: Option<&str>,
         client_id: &str,
+        run_id: Option<uuid::Uuid>,
     ) -> Result<Value> {
         let mut msg = json!({
             "from_user_id": "",
@@ -663,6 +673,9 @@ impl WeixinChannel {
         });
         if let Some(token) = context_token {
             msg["context_token"] = json!(token);
+        }
+        if let Some(id) = run_id {
+            msg["run_id"] = json!(id.to_string());
         }
         let body = json!({ "msg": msg, "base_info": base_info() });
         let response = self
@@ -699,6 +712,13 @@ impl WeixinChannel {
         item: Value,
         filename: Option<&str>,
     ) -> Result<()> {
+        let (fallback, run_id) = match context {
+            ReplyContext::Weixin {
+                context_token,
+                run_id,
+            } => (context_token, run_id),
+            _ => (None, None),
+        };
         let mut context_token = self
             .sync
             .lock()
@@ -706,27 +726,24 @@ impl WeixinChannel {
             .context_tokens
             .get(&peer_id)
             .cloned()
-            .or_else(|| match &context {
-                ReplyContext::Weixin {
-                    context_token: Some(token),
-                } if !token.trim().is_empty() => Some(token.clone()),
-                _ => None,
-            });
+            .or_else(|| fallback.filter(|t| !t.trim().is_empty()));
         let client_id = uuid::Uuid::new_v4().to_string();
         let mut rate_limit_retries = 0usize;
         let mut stale_retry = false;
 
         loop {
             let body = self
-                .post_sendmessage(&peer_id, &item, context_token.as_deref(), &client_id)
+                .post_sendmessage(
+                    &peer_id,
+                    &item,
+                    context_token.as_deref(),
+                    &client_id,
+                    run_id,
+                )
                 .await?;
             let (code, server_message) = code_and_message(&body);
             match code {
-                None | Some(0)
-                    if ["ret", "errcode"]
-                        .iter()
-                        .all(|k| body.get(*k).is_none_or(|v| v == 0)) =>
-                {
+                None | Some(0) if send_accepted(&body) => {
                     if let (Some(id), Some(summary)) = (
                         message_id(&body["message_id"]),
                         item_summary(&item, filename),
@@ -784,6 +801,89 @@ impl WeixinChannel {
 }
 
 impl Channel for WeixinChannel {
+    fn tool_progress(
+        &self,
+        chat: &ChatKey,
+        base: &mut ReplyContext,
+    ) -> Option<(crate::acp::ToolObserver, BoxFuture<'_, ()>)> {
+        const MAX_CALLS: usize = 3;
+        let ReplyContext::Weixin {
+            context_token,
+            run_id,
+        } = base
+        else {
+            return None;
+        };
+        if !self.tool_progress {
+            return None;
+        }
+        let run = uuid::Uuid::new_v4();
+        *run_id = Some(run);
+        let token = context_token.clone();
+        let peer = chat.chat_id.clone();
+        let (tx, mut rx) = mpsc::channel(MAX_CALLS * 2);
+        // Keep even completed IDs until the turn ends to coalesce repeated updates.
+        // No agent-provided string crosses the queue.
+        let mut calls = Vec::<(ToolCallId, &'static str, bool)>::new();
+        let observe: crate::acp::ToolObserver = Box::new(move |id, kind, status| {
+            let i = match calls.iter().position(|c| c.0 == *id) {
+                Some(i) => i,
+                None if calls.len() < MAX_CALLS && id.0.len() <= 1024 => {
+                    let Some(kind) = kind else { return };
+                    let name = match kind {
+                        ToolKind::Read => "读取",
+                        ToolKind::Edit | ToolKind::Delete | ToolKind::Move => "修改",
+                        ToolKind::Execute => "执行",
+                        ToolKind::Search => "搜索",
+                        ToolKind::Fetch => "获取",
+                        ToolKind::Think => "思考",
+                        _ => "工具",
+                    };
+                    let i = calls.len();
+                    calls.push((id.clone(), name, false));
+                    let _ = tx.try_send((i, name, None));
+                    i
+                }
+                _ => return,
+            };
+            let (_, name, finished) = &mut calls[i];
+            let result = match status {
+                Some(ToolCallStatus::Completed) => "completed",
+                Some(ToolCallStatus::Failed) => "failed",
+                _ => return,
+            };
+            if !*finished {
+                *finished = true;
+                let _ = tx.try_send((i, *name, Some(result)));
+            }
+        });
+        let send = Box::pin(async move {
+            while let Some((i, name, status)) = rx.recv().await {
+                if rx.is_closed() {
+                    break; // The collector finished or /stop closed it during the grace period.
+                }
+                let mut tool = json!({"tool_name":name,"tool_call_id":(i+1).to_string()});
+                let (kind, key) = if let Some(status) = status {
+                    tool["status"] = json!(status);
+                    (12, "tool_call_result_item")
+                } else {
+                    (11, "tool_call_start_item")
+                };
+                let item = json!({"type":kind,"create_time_ms":jiff::Timestamp::now().as_millisecond(),
+                    "is_completed":status.is_some(), (key):tool});
+                // No retries, token invalidation, or quote history for best-effort events.
+                let client = uuid::Uuid::new_v4().to_string();
+                let post =
+                    self.post_sendmessage(&peer, &item, token.as_deref(), &client, Some(run));
+                if !matches!(tokio::time::timeout(Duration::from_secs(2), post).await, Ok(Ok(body)) if send_accepted(&body))
+                {
+                    break;
+                }
+            }
+        });
+        Some((observe, send))
+    }
+
     fn send_typing<'a>(
         &'a self,
         chat: &'a ChatKey,
@@ -971,7 +1071,10 @@ impl Channel for WeixinChannel {
                         peer_id: from_user_id,
                         msg_id,
                         text,
-                        reply_context: Some(ReplyContext::Weixin { context_token }),
+                        reply_context: Some(ReplyContext::Weixin {
+                            context_token,
+                            run_id: None,
+                        }),
                     };
                     tokio::select! {
                         biased;
@@ -1101,6 +1204,7 @@ pub fn build(config: WeixinConfig, state: Arc<dyn StateStore>) -> Result<Arc<dyn
         retrying: Default::default(),
         sync_dirty: Default::default(),
         markdown_mode: config.markdown_mode,
+        tool_progress: config.tool_progress,
         client,
         base_url,
         cdn_base_url: normalize_base_url(&config.cdn_base_url),

@@ -359,11 +359,7 @@ async fn gate(config: &Config, job: &ScheduleConfig) -> Result<bool> {
     let Some((exe, args)) = job.gate_command.split_first() else {
         return Ok(true);
     };
-    let agent = config
-        .agents
-        .iter()
-        .find(|a| a.name == job.agent)
-        .context("unknown agent")?;
+    let agent = config.agent(&job.agent).context("unknown agent")?;
     let mut command = Command::new(exe);
     for key in config.channels.secret_env_names() {
         command.env_remove(key);

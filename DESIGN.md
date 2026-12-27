@@ -38,8 +38,11 @@ privileges of the service account and has its own working directory.
    substitutes one internal key for all chats on that agent. This shares
    history, model selection and session controls. Each job retains the real
    origin for replies, approvals, tools and transcript metadata.
-4. Each key has one active job and up to 32 waiting. `/new` and `/model`
-   run in order. `/stop` bypasses the queue. `/queue` and `/clear` are
+4. Each key has one active job and up to 32 waiting messages. An attachment
+   may wait for a caption in the same FIFO. Pickup combines adjacent inputs
+   only within one chat and sender, keeping command and timer boundaries.
+   The last input supplies the reply context. `/new` and `/model`
+   run in order. `/stop` bypasses the queue. Queue management commands are
    restricted to the caller's own DM jobs. `/status` shows channels,
    elapsed time, queue depth and available usage. A live plan step is
    visible in its originating chat. Local replies reserve their order per

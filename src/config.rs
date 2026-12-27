@@ -14,6 +14,8 @@ use crate::types::{ChannelKind, ChatKey, ChatType};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default = "default_attachment_wait")]
+    pub attachment_wait_secs: u32,
     pub timezone: Option<String>,
     #[serde(default = "default_log_level")]
     pub log_level: String,
@@ -27,6 +29,10 @@ pub struct Config {
     pub channels: Channels,
 }
 
+fn default_attachment_wait() -> u32 {
+    5
+}
+
 fn default_log_level() -> String {
     "info".into()
 }
@@ -36,6 +42,10 @@ fn default_state_dir() -> PathBuf {
 }
 
 impl Config {
+    pub(crate) fn agent(&self, name: &str) -> Option<&AgentConfig> {
+        self.agents.iter().find(|a| a.name == name)
+    }
+
     pub(crate) fn reminder_zone(&self) -> &str {
         self.timezone.as_deref().unwrap_or("Asia/Shanghai")
     }
@@ -299,7 +309,7 @@ impl Config {
             {
                 bail!("schedules[{i}].catch_up_secs: only valid for cron, maximum 86400");
             }
-            let agent = self.agents.iter().find(|a| a.name == job.agent).unwrap();
+            let agent = self.agent(&job.agent).unwrap();
             if let Some(mode) = job.permission_mode
                 && !agent.permission_mode.permits(mode)
             {
@@ -749,6 +759,13 @@ pub struct Channels {
 }
 
 impl Channels {
+    pub(crate) fn allow_from(&self, kind: ChannelKind) -> Option<&[String]> {
+        match kind {
+            ChannelKind::Weixin => self.weixin.allow_from.as_deref(),
+            ChannelKind::Qqbot => self.qqbot.allow_from.as_deref(),
+        }
+    }
+
     pub(crate) fn secret_env_names(&self) -> Vec<String> {
         [
             Some("WEIXIN_TOKEN"),
@@ -786,6 +803,7 @@ pub enum QqbotMarkdownMode {
 #[serde(default, deny_unknown_fields)]
 pub struct WeixinConfig {
     pub markdown_mode: WeixinMarkdownMode,
+    pub tool_progress: bool,
     pub enabled: bool,
     pub base_url: String,
     pub cdn_base_url: String,
@@ -800,6 +818,7 @@ impl Default for WeixinConfig {
     fn default() -> Self {
         Self {
             markdown_mode: WeixinMarkdownMode::default(),
+            tool_progress: false,
             enabled: false,
             base_url: "https://ilinkai.weixin.qq.com".into(),
             cdn_base_url: "https://novac2c.cdn.weixin.qq.com/c2c".into(),
@@ -936,6 +955,7 @@ mod tests {
         let executable = bin.join("agent-bin");
         write_executable(&executable, true);
         Config {
+            attachment_wait_secs: default_attachment_wait(),
             timezone: None,
             log_level: "info".into(),
             state_dir: dir.join("state"),
@@ -1149,6 +1169,7 @@ mod tests {
         assert!(!cfg.agents[0].save_memory_on_new);
         assert_eq!(cfg.agents[0].inbox_retention_days, 0);
         assert_eq!(cfg.agents[0].reply_mode, ReplyMode::Final);
+        assert_eq!(cfg.attachment_wait_secs, 5);
     }
 
     #[test]

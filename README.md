@@ -21,7 +21,7 @@ IM REST replies ◄──────── text chunks + media ◄────�
 ## Quick start
 
 Use Rust 1.88+ on Linux and an installed, authenticated ACP agent. The example
-uses `opencode acp`; replace the command if you use another agent.
+uses `opencode acp`. See [tested ACP agents](docs/agents.md) for version details.
 
 ```sh
 cargo build --release --locked
@@ -112,6 +112,7 @@ enabled = true
 - Weixin uses the saved login and returned base URL, or `account_id` with
   `token_env`/`token`. QQ uses `app_id_env`/`app_id` and
   `client_secret_env`/`client_secret`. Choose one source per credential.
+- Weixin `tool_progress = true` enables experimental [tool updates in DMs](docs/queue.md).
 - `run` holds an exclusive lock on `state_dir` (0700). `check` does not lock it. Session IDs, login credentials,
   cursors and peer tokens are stored in private JSON files (0600). Queued
   messages are in memory. Crashed workers restart and try to reload sessions;
@@ -182,7 +183,11 @@ quote shows as unavailable after restart, eviction or a missing platform
 ID. A chat or message ID over 1,024 bytes is skipped by this cache.
 Quotes are included in prompts and therefore in saved conversations.
 
-Send an attachment with or without text. When the routed turn starts,
+Send an attachment with or without text. A file sent alone waits up to
+five seconds for a caption. Set `attachment_wait_secs = 0` at the top of
+the config to skip the wait. Idle text starts immediately. When busy,
+the [queue](docs/queue.md) combines consecutive messages from one sender.
+When the routed turn starts,
 acpclaw saves each download under `<agent.home_dir>/.inbox/` with a unique,
 sanitized filename. The agent receives your text and a line such as
 `[Attachment saved: /srv/agent/.inbox/…-chart.png (image/png)]`.
@@ -254,25 +259,29 @@ routing checks. Both work while the agent is busy and never reach the model.
 
 | Message | Effect |
 | --- | --- |
-| `/help` | List chat commands and their effects. |
-| `/whoami` | In a DM, return only your sender ID for this channel, even in `shared` mode. Groups receive a prompt to use a DM, with no IDs. |
-| `/new` | Wait for earlier turns, then create and save a fresh session. |
-| `/stop` | Request cancellation of the active turn, keeping queued turns. |
+| `/help`, `/commands` | List chat commands. |
+| `/whoami`, `/id` | Show your sender ID in a DM. |
+| `/new`, `/reset` | Wait for earlier turns, then start a fresh session. |
+| `/resume`, `/sessions` | [List up to five previous DM sessions](docs/queue.md). Use `/resume 1` to return to the latest. Requires `per_chat` and ACP loading support. |
+| `/stop` | Stop the active turn. When idle, cancel your batch of attachments waiting for a caption. |
+| `/verbose`, `/v` | Show this chat's reply mode. Add `on` (`all`, `new`, `full`) or `off` to override it until restart. |
 | `/full` | Show the latest shortened reply in this chat in full. Kept in memory until a newer one or a restart. |
 | `/status` | Show worker and channel state, turn duration, queue depth and available ACP plan and token usage. |
-| `/model` | Show the current model and IDs advertised by the ACP model selector. |
+| `/model`, `/models` | Show the current model and IDs advertised by the ACP model selector. |
 | `/model <id>` | Queue a switch to an advertised ID. The override survives `/new` and restarts while the agent offers that ID. |
-| `/queue` | [Check progress](docs/queue.md) and your own pending turns in this DM. |
-| `/clear` | Remove your waiting turns in this DM. Does not stop the active turn or remove scheduled jobs. |
+| `/model reset` | Clear the override. Use the configured model or the agent's initial model. |
+| `/model default` | Select the ID `default` if listed. Otherwise clear the override. |
+| `/queue`, `/q` | [Check progress](docs/queue.md) in a DM. Use `list`, `rm N`, `clear` or add prompt text. |
+| `/clear` | Show guidance only. |
 | `/approve CODE`, `/deny CODE` | Answer a one-time `ask` permission request from the original DM within 60 seconds. |
-| `/jobs` | List schedules, their last run and delivery status across restarts. |
+| `/jobs`, `/cron` | List configured schedules, their last run and delivery status. |
 | `/remind 10m 水开了` | [Personal reminders](docs/reminders.md): send a one-off text after a delay. |
 | `/remind daily 08:00 早餐` | Repeat at local wall time (Asia/Shanghai by default). |
 | `/reminders`, `/cancel <id>` | List or cancel your reminders. Proactive IM delivery is not guaranteed. |
 | `/last` | [Recover a failed reply](docs/outbox.md) as text, without running the task again. |
 | `/recall <keyword>` | [Search local notes and transcripts](docs/recall.md) in a single-owner workspace. |
 
-The personal commands `/whoami`, `/queue`, `/clear`, `/approve`, `/deny`,
+The personal commands `/whoami`, `/resume`, `/queue`, `/clear`, `/approve`, `/deny`,
 `/remind`, `/reminders`, `/cancel`, `/last` and `/recall` require a DM.
 Use `/jobs` for configured schedules. Use `/reminders` for tasks created
 in the current DM.
@@ -281,7 +290,7 @@ Use `/whoami` to verify an already admitted sender. It cannot bypass an
 allowlist for initial setup. Weixin returns `from_user_id`; QQ DMs return
 `user_openid`, which is distinct from the `member_openid` used for QQ groups.
 
-Other text goes to the agent. Each session can queue 32 turns behind its active
+Other text goes to the agent. Each session can queue 32 messages behind its active
 turn. Replies split at 2,000 characters on Weixin and 4,000 on QQ. Typing
 indicators refresh every five seconds on Weixin. QQ DMs get one best-effort
 60-second indicator to conserve the reply quota. QQ typing, approvals,
@@ -298,13 +307,24 @@ see the available choices. An unsupported `model` in the config still raises
 an error when applied.
 
 `/stop` interrupts an attachment download, worker wait or session setup,
-including `/new` and `/model`. Each worker has 30 seconds to answer
+including `/new`, `/resume` and `/model`. Each worker has 30 seconds to answer
 `initialize` before a retry with backoff. For a prompt already sent,
 acpclaw sends `session/cancel` and waits up to 3 seconds for the prompt to end.
 If it stays stuck, acpclaw restarts that agent to stop the process and prevent
 late output from reaching the next turn. **This also interrupts other active
 chats on the same agent.** Interrupted prompts are never replayed. Queued
 turns wait for the worker to be ready again.
+
+### Moving from Hermes or OpenClaw
+
+- Send `/new` or `/reset` alone. Both start a fresh session. Arguments
+  only show usage. `/clear` leaves the session and queue intact.
+- `/queue clear` removes your pending DM turns. Queue modes, editing and
+  reordering are unsupported.
+- [Approvals](docs/approvals.md) require a code. `/approve CODE allow-once`
+  and `/approve CODE deny` work. Session and permanent grants are refused.
+- `/verbose` controls the text of replies. `/models` shares the `/model`
+  selector. `/cron` is read-only.
 
 ## Scheduled messages
 
@@ -373,8 +393,9 @@ claims, `/reminders` for private tasks and `/last` for failed DM replies.
 what retries automatically and when to repair a file before restarting.
 Storage warnings appear once per incident in chat. Scheduled messages
 omit these notices. Use `/status` to see ongoing problems.
-A failed session load can start a fresh session. The next reply warns
-about the lost context. Missing approval, incomplete turns and empty
+If automatic loading fails, the worker can start a fresh session and
+warn about lost context. A failed `/resume` keeps the current session.
+Missing approval, incomplete turns and empty
 agent responses also get an explanation. Check the result before retrying
 an operation. Failed local replies are counted per channel in `/status`.
 
@@ -382,8 +403,8 @@ an operation. Failed local replies are counted per channel in `/status`.
 
 Budget about 20 MiB for both quote caches and the 4,096-entry deduplication
 table, plus headroom for the allocator, media transfers and agent processes.
-In a 64-bit Linux test, live allocations at first fill were about 1.2 MiB
-with short text and 18 MiB with 1,024-byte IDs and four-byte characters.
+In a 64-bit Linux test, live allocations at first fill were about 1.1 MiB
+with short text and 14 MiB with 1,024-byte IDs and four-byte characters.
 Longer platform IDs in the deduplication table can use more. Sessions and
 peer context grow with the number of admitted chats. Use a short allowlist
 on small systems.

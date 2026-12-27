@@ -1,4 +1,5 @@
 log_level = "info"
+# attachment_wait_secs = 5 # wait for text after a file, 0 disables the wait
 # timezone = "Asia/Shanghai" # otherwise cron uses UTC, reminders Asia/Shanghai
 state_dir = "~/.local/state/acpclaw"
 default_agent = "personal"
@@ -21,6 +22,7 @@ routes = [{ channel = "qqbot", chat_id = "group-openid" }]
 [channels.weixin]
 enabled = false
 markdown_mode = "strip" # strip (default) or raw
+tool_progress = false # experimental tool categories in Weixin DMs
 base_url = "https://ilinkai.weixin.qq.com"
 default_agent = "personal"
 # Upgrading to 0.5: omitting this list with saved QR login admits only the

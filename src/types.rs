@@ -32,8 +32,14 @@ pub struct TurnKey {
 #[derive(Clone)]
 pub enum ReplyContext {
     Proactive,
-    Weixin { context_token: Option<String> },
-    Qqbot { msg_id: String, msg_seq: u32 },
+    Weixin {
+        context_token: Option<String>,
+        run_id: Option<uuid::Uuid>,
+    },
+    Qqbot {
+        msg_id: String,
+        msg_seq: u32,
+    },
 }
 
 /// Deferred until the message has passed admission and reached its turn.
@@ -68,7 +74,11 @@ pub struct OutboundMessage {
 pub enum SlashCommand {
     Help,
     Whoami,
+    Queue(String),
+    Verbose(String),
+    Usage(&'static str),
     Model(Option<String>),
+    Resume(Option<usize>),
     Jobs,
     Full,
     New,
